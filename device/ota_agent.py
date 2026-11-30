@@ -156,6 +156,18 @@ TOPIC_SEG_CHUNKS = "chunks"
 TOPIC_SEG_META = "meta"
 TOPIC_SEG_DATA = "data"
 
+# Minimum trailing-segment counts after split('/'), used to safely index
+# negative offsets when parsing the topic. For manifest/complete the tail is
+# [session_id, suffix] (2 segments); for chunks it is
+# [session_id, "chunks", "meta"|"data", index] (4 segments).
+MIN_TOPIC_SEGMENTS_MANIFEST_COMPLETE = 2
+MIN_TOPIC_SEGMENTS_CHUNKS = 4
+# Negative offsets of the session_id in each topic shape.
+SESSION_ID_OFFSET_MANIFEST_COMPLETE = -2
+SESSION_ID_OFFSET_CHUNKS = -4
+# Where the chunks marker lives in a chunks topic.
+CHUNKS_MARKER_OFFSET = -3
+
 PM2_SERVICES_TO_RESTART = ("scheduler", "app", "MQTT_Control_Consumer")
 PM2_AGENT_SERVICE = "ota"
 # Restarting the agent kills this process, so it waits for the ack to go out first.
@@ -486,10 +498,12 @@ def on_message(client, userdata, msg):
     #   <TOPIC>/<session_id>/chunks/<meta|data>/<index>
     # Session id is the segment right above the suffix: one back for
     # manifest/complete, three back for chunks.
-    if topic_parts[-1] in (TOPIC_SEG_MANIFEST, TOPIC_SEG_COMPLETE) and len(topic_parts) >= 2:
-        session_id = topic_parts[-2]
-    elif len(topic_parts) >= 4 and topic_parts[-3] == TOPIC_SEG_CHUNKS:
-        session_id = topic_parts[-4]
+    if (topic_parts[-1] in (TOPIC_SEG_MANIFEST, TOPIC_SEG_COMPLETE)
+            and len(topic_parts) >= MIN_TOPIC_SEGMENTS_MANIFEST_COMPLETE):
+        session_id = topic_parts[SESSION_ID_OFFSET_MANIFEST_COMPLETE]
+    elif (len(topic_parts) >= MIN_TOPIC_SEGMENTS_CHUNKS
+            and topic_parts[CHUNKS_MARKER_OFFSET] == TOPIC_SEG_CHUNKS):
+        session_id = topic_parts[SESSION_ID_OFFSET_CHUNKS]
     else:
         return
 
