@@ -33,7 +33,9 @@ from ack_capture import DeploymentAckCollector, DEFAULT_ACK_WAIT_SECONDS
 SERVER_DIR = Path(__file__).resolve().parent
 PUBLISHER_ENV_PATH = SERVER_DIR / "publisher.env"
 TARGETS_CONFIG_PATH = SERVER_DIR / "targets.config.json"
-TARGETS_RESOLVED_PATH = SERVER_DIR / "targets.resolved.json"
+# write_resolved_file writes targets.resolved-<group>-<timestamp>.json into this
+# directory, one file per deployment, so the audit history is preserved.
+TARGETS_RESOLVED_DIR = SERVER_DIR
 
 REQUIRED_ENV_KEYS = (
     "REPO_PATHS", "DEVICE_GROUP",
@@ -248,6 +250,7 @@ def send_archive_over_mqtt(archive_path: Path, base_topic: str, broker: str, por
 
         print(f"[info] Waiting up to {ack_wait_seconds}s for device acks ...")
         ack_summary = collector.wait()
+        collector.print_summary()
         report_path = collector.write_xlsx()
         print(f"[info] Ack report: {report_path}  ({ack_summary})")
 
@@ -315,10 +318,14 @@ def main():
                 file_hash = sha256_of_file(archive_path)
                 print(f"[info] SHA256: {file_hash}")
 
-                if resolved["config_mode"] != "all":
-                    expected_targets = resolved["requested_devices"]
-                else:
-                    expected_targets = [{"name": m, "mac": m} for m in resolved["effective_macs"]]
+                # The ack summary buckets must match effective_macs — the
+                # devices the manifest actually targets. Map each effective MAC
+                # to its sensor name from Mongo where available.
+                name_by_mac = {d["mac"]: d["name"] for d in resolved["all_devices"]}
+                expected_targets = [
+                    {"name": name_by_mac.get(mac, mac), "mac": mac}
+                    for mac in resolved["effective_macs"]
+                ]
 
                 print(f"[info] Sending over MQTT to {MQTT_BROKER}:{MQTT_PORT} topic '{MQTT_BASE_TOPIC}/{device_group}' ...")
                 result = send_archive_over_mqtt(
@@ -339,9 +346,11 @@ def main():
                 )
 
                 # Audit record is written only after the publish succeeds, so
-                # targets.resolved.json always reflects what was actually sent.
-                write_resolved_file(TARGETS_RESOLVED_PATH, device_group, resolved, manifest_targets, archive_path.name)
-                print(f"[info] Target audit written to {TARGETS_RESOLVED_PATH}")
+                # each targets.resolved-*.json reflects what was actually sent.
+                resolved_path = write_resolved_file(
+                    TARGETS_RESOLVED_DIR, device_group, resolved, manifest_targets, archive_path.name,
+                )
+                print(f"[info] Target audit written to {resolved_path}")
 
                 print("[info] MQTT send complete.")
                 print(json.dumps(result, indent=2))
