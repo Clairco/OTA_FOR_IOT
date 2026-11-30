@@ -184,7 +184,7 @@ def get_ethernet_mac():
         return mac.upper()
 
     except Exception as e:
-        return f"Error: {str(e)}"
+        exit_with_config_error(f"Could not determine MAC address: {e}")
 # ============================
 
 MAC_ADDRESS = get_ethernet_mac()
