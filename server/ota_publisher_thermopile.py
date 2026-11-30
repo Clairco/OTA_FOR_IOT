@@ -248,6 +248,7 @@ def send_archive_over_mqtt(archive_path: Path, base_topic: str, broker: str, por
 
         print(f"[info] Waiting up to {ack_wait_seconds}s for device acks ...")
         ack_summary = collector.wait()
+        collector.print_summary()
         report_path = collector.write_xlsx()
         print(f"[info] Ack report: {report_path}  ({ack_summary})")
 
@@ -315,10 +316,14 @@ def main():
                 file_hash = sha256_of_file(archive_path)
                 print(f"[info] SHA256: {file_hash}")
 
-                if resolved["config_mode"] != "all":
-                    expected_targets = resolved["requested_devices"]
-                else:
-                    expected_targets = [{"name": m, "mac": m} for m in resolved["effective_macs"]]
+                # The ack summary buckets must match effective_macs — the
+                # devices the manifest actually targets. Map each effective MAC
+                # to its sensor name from Mongo where available.
+                name_by_mac = {d["mac"]: d["name"] for d in resolved["all_devices"]}
+                expected_targets = [
+                    {"name": name_by_mac.get(mac, mac), "mac": mac}
+                    for mac in resolved["effective_macs"]
+                ]
 
                 print(f"[info] Sending over MQTT to {MQTT_BROKER}:{MQTT_PORT} topic '{MQTT_BASE_TOPIC}/{device_group}' ...")
                 result = send_archive_over_mqtt(

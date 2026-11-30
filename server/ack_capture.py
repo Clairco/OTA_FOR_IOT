@@ -10,10 +10,11 @@ Attach ordering contract:
     2. publisher constructs DeploymentAckCollector and calls .attach(client)
     3. publisher then publishes manifest, chunks and complete
     4. publisher calls .wait() (blocks until all expected terminal or timeout)
-    5. publisher calls .write_xlsx() and finally client.loop_stop/disconnect
+    5. publisher calls .print_summary() and .write_xlsx(), then client.loop_stop/disconnect
 
-Acks carry no session_id or sha, so correlation is purely by MAC inside the
-publish window. Acks from MACs not in expected_targets are dropped.
+Acks now carry session_id and filename (see device/ota_agent.py publish_ack).
+The collector drops any ack whose session_id does not match the one it was
+built for, and any ack from a MAC outside expected_targets.
 """
 import json
 import threading
@@ -158,6 +159,42 @@ class DeploymentAckCollector:
             "timed_out": timed_out,
         }
 
+    def summary_buckets(self):
+        """
+        Group every expected MAC into updated / failed / no_reply for the
+        operator-facing per-deployment report. Each entry is
+        (sensor_name, mac, reason_or_None) so failures carry their reason.
+        """
+        buckets = {"updated": [], "failed": [], "no_reply": []}
+        with self._lock:
+            for row in self._rows.values():
+                entry = (row["sensor_name"], row["mac"], row.get("first_reason"))
+                status = row["first_status"]
+                if status == "updated":
+                    buckets["updated"].append(entry)
+                elif status == "failed":
+                    buckets["failed"].append(entry)
+                else:
+                    buckets["no_reply"].append(entry)
+        return buckets
+
+    def print_summary(self):
+        """Print updated / failed / no-reply MACs for this deployment."""
+        buckets = self.summary_buckets()
+        total = sum(len(v) for v in buckets.values())
+        print(f"[info] Ack summary for session {self.session_id} "
+              f"({len(buckets['updated'])}/{total} updated, "
+              f"{len(buckets['failed'])} failed, "
+              f"{len(buckets['no_reply'])} no reply):")
+        for name, mac, _ in buckets["updated"]:
+            print(f"  [updated]  {mac}  {name}")
+        for name, mac, reason in buckets["failed"]:
+            detail = f"  reason={reason}" if reason else ""
+            print(f"  [failed]   {mac}  {name}{detail}")
+        for name, mac, _ in buckets["no_reply"]:
+            print(f"  [no reply] {mac}  {name}")
+        return buckets
+
     def write_xlsx(self, path=None):
         if path is None:
             path = self._default_report_path()
@@ -222,6 +259,11 @@ class DeploymentAckCollector:
             print(f"[warn] ack dropped (malformed payload): {e}")
             return
         if not isinstance(payload, dict):
+            return
+        # Acks from a different deployment (e.g., a parallel publisher) share
+        # the OTA/ack topic; drop anything whose session_id does not match ours.
+        ack_session = payload.get("session_id")
+        if ack_session and ack_session != self.session_id:
             return
         mac = (payload.get("mac") or "").upper()
         if not mac:
