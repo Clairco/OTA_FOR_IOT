@@ -220,15 +220,23 @@ def confirm_deployment(resolved: dict, device_group: str, manifest_targets: dict
 
 
 def write_resolved_file(
-    path: Path,
+    base_dir: Path,
     device_group: str,
     resolved: dict,
     manifest_targets: dict,
     archive_filename: str,
-) -> None:
-    """Record what was actually sent, for post-mortem lookups."""
+) -> Path:
+    """
+    Write one `targets.resolved-<group>-<timestamp>.json` per deployment under
+    base_dir and return the path. A fresh file every push keeps the full audit
+    history on disk; a single rolling file would lose everything before the
+    most recent deployment.
+    """
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y%m%d-%H%M%SZ")
+    path = base_dir / f"targets.resolved-{device_group}-{stamp}.json"
     data = {
-        "resolved_at": datetime.now(timezone.utc).isoformat(),
+        "resolved_at": now.isoformat(),
         "device_group": device_group,
         "config_mode": resolved["config_mode"],
         "known_device_count": len(resolved["all_macs"]),
@@ -238,4 +246,6 @@ def write_resolved_file(
         "manifest_targets": manifest_targets,
         "archive_filename": archive_filename,
     }
+    base_dir.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n")
+    return path
