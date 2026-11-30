@@ -189,6 +189,18 @@ TOPIC_SEG_CHUNKS = "chunks"
 TOPIC_SEG_META = "meta"
 TOPIC_SEG_DATA = "data"
 
+# Minimum trailing-segment counts after split('/'), used to safely index
+# negative offsets when parsing the topic. For manifest/complete the tail is
+# [session_id, suffix] (2 segments); for chunks it is
+# [session_id, "chunks", "meta"|"data", index] (4 segments).
+MIN_TOPIC_SEGMENTS_MANIFEST_COMPLETE = 2
+MIN_TOPIC_SEGMENTS_CHUNKS = 4
+# Negative offsets of the session_id in each topic shape.
+SESSION_ID_OFFSET_MANIFEST_COMPLETE = -2
+SESSION_ID_OFFSET_CHUNKS = -4
+# Where the chunks marker lives in a chunks topic.
+CHUNKS_MARKER_OFFSET = -3
+
 PM2_SERVICES_TO_RESTART = ("scheduler", "app", "MQTT_Control_Consumer")
 PM2_AGENT_SERVICE = "ota"
 # Restarting the agent kills this process, so it waits for the ack to go out first.
@@ -269,7 +281,7 @@ def get_ethernet_mac():
         return mac.upper()
 
     except Exception as e:
-        return f"Error: {str(e)}"
+        exit_with_config_error(f"Could not determine MAC address: {e}")
 # ============================
 
 MAC_ADDRESS = get_ethernet_mac()

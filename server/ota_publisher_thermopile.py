@@ -33,7 +33,9 @@ from ack_capture import DeploymentAckCollector, DEFAULT_ACK_WAIT_SECONDS
 SERVER_DIR = Path(__file__).resolve().parent
 PUBLISHER_ENV_PATH = SERVER_DIR / "publisher.env"
 TARGETS_CONFIG_PATH = SERVER_DIR / "targets.config.json"
-TARGETS_RESOLVED_PATH = SERVER_DIR / "targets.resolved.json"
+# write_resolved_file writes targets.resolved-<group>-<timestamp>.json into this
+# directory, one file per deployment, so the audit history is preserved.
+TARGETS_RESOLVED_DIR = SERVER_DIR
 
 REQUIRED_ENV_KEYS = (
     "REPO_PATHS", "DEVICE_GROUP",
@@ -344,9 +346,11 @@ def main():
                 )
 
                 # Audit record is written only after the publish succeeds, so
-                # targets.resolved.json always reflects what was actually sent.
-                write_resolved_file(TARGETS_RESOLVED_PATH, device_group, resolved, manifest_targets, archive_path.name)
-                print(f"[info] Target audit written to {TARGETS_RESOLVED_PATH}")
+                # each targets.resolved-*.json reflects what was actually sent.
+                resolved_path = write_resolved_file(
+                    TARGETS_RESOLVED_DIR, device_group, resolved, manifest_targets, archive_path.name,
+                )
+                print(f"[info] Target audit written to {resolved_path}")
 
                 print("[info] MQTT send complete.")
                 print(json.dumps(result, indent=2))

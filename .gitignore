@@ -48,3 +48,14 @@ logs/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Server local/generated state (keep *.example.json templates tracked)
+server/reports/
+server/*.resolved.json
+server/targets.config.json
+server/agent_targets.config.json
+server/agent_publisher.config.json
+server/agent_env_patch.json
+server/publisher.env
+!server/*.example.json
+!server/*.example
