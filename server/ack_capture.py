@@ -260,10 +260,11 @@ class DeploymentAckCollector:
             return
         if not isinstance(payload, dict):
             return
-        # Acks from a different deployment (e.g., a parallel publisher) share
-        # the OTA/ack topic; drop anything whose session_id does not match ours.
-        ack_session = payload.get("session_id")
-        if ack_session and ack_session != self.session_id:
+        # OTA/ack is shared across every deployment on the broker. Only acks
+        # whose session_id matches ours belong to this collector; everything
+        # else (other publishers, stale replies, agents that never learned to
+        # stamp session_id) is dropped.
+        if payload.get("session_id") != self.session_id:
             return
         mac = (payload.get("mac") or "").upper()
         if not mac:
