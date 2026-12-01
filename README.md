@@ -13,8 +13,7 @@ server/ota_publisher_*.py ──► ota/updates/<target>/... ──► device/ot
 
 | File                                 | Runs on                                 | What it does                                                                                                                   |
 | ------------------------------------ | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `server/ota_publisher_thermopile.py` | Developer laptop                        | Packs the thermopile code folder into `repo_bundle-thermopile-<timestamp>.tar.gz` and publishes it to `ota/updates/thermopile`. Reads `targets.config.json` and MongoDB to decide which devices in the group this push targets; prompts for confirmation before publishing. |
-| `server/ota_publisher_pcs.py`        | Developer laptop                        | Same, for PCS (`ota/updates/PCSBLRCLX`). Publishes to every device in the group (no target filter).                                                                                        |
+| `server/ota_publisher.py`            | Developer laptop                        | Packs the device code folder into `repo_bundle-<group>-<timestamp>.tar.gz` and publishes it to `ota/updates/<group>`. The device group (thermopile, PCS, ...) comes from `DEVICE_GROUP` in `publisher.env`. Reads `targets.config.json` and MongoDB to decide which devices in the group this push targets; prompts for confirmation before publishing. |
 | `server/ota_publisher_agent.py`      | Developer laptop                        | **Agent self-update pipeline.** Ships a new `ota_agent.py` and/or `agent.env` to the fleet over the separate `OTA_AGENT` MQTT topic. Password-gated, requires a typed risk-acknowledgement phrase, and writes an append-only audit log. See [Agent self-update](#agent-self-update-updating-ota_agentpy). |
 | `device/ota_agent.py`                | Each device, pm2 process `ota` (verify) | Receives the bundle, checks the manifest's target list, verifies SHA-256, replaces `PROD_DIR`, restarts the pm2 processes. Also listens on `OTA_AGENT` for agent self-updates and runs the candidate agent with `--selfcheck` before committing the swap. |
 
@@ -42,7 +41,7 @@ server/ota_publisher_*.py ──► ota/updates/<target>/... ──► device/ot
 
 1. Set `REPO_PATHS` in `server/publisher.env` to the code folder you want to ship.
 2. Pick which devices in the group this push goes to — see [Selective delivery](#selective-delivery-adding-devices-and-picking-a-mode) below.
-3. Run `python3 server/ota_publisher_thermopile.py` (or the PCS one). The thermopile publisher queries MongoDB, prints the plan (group size, mode, device list, effective target count), and asks for confirmation before building the archive or opening MQTT. Type `y` or `yes` to proceed.
+3. Run `python3 server/ota_publisher.py`. The publisher queries MongoDB, prints the plan (group size, mode, device list, effective target count), and asks for confirmation before building the archive or opening MQTT. Type `y` or `yes` to proceed.
 4. Each targeted device replies on `OTA/ack` with `{"mac": ..., "status": "updated"}`. Non-targeted devices in the group see the manifest, log that they aren't targeted, and ignore the chunks.
 5. The resolved target list (what the publisher actually sent) is written to `server/targets.resolved.json` as an audit record.
 

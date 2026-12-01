@@ -180,7 +180,10 @@ def send_archive_over_mqtt(archive_path: Path, base_topic: str, broker: str, por
                            username=None, password=None, qos=1, retain_manifest=False, chunk_size=256*1024,
                            manifest_targets=None, expected_targets=None,
                            ack_wait_seconds=DEFAULT_ACK_WAIT_SECONDS,
-                           reports_dir=None, group="thermopile"):
+                           reports_dir=None, group=None):
+    if not group:
+        print("[error] send_archive_over_mqtt requires a non-empty 'group'", file=sys.stderr)
+        sys.exit(1)
     client = paho.Client(client_id="", userdata=None, protocol=paho.MQTTv5)
     client.tls_set(cert_reqs=paho.ssl.CERT_NONE)  # disable CA check (since you're using self-signed)
     client.tls_insecure_set(True)
@@ -342,7 +345,7 @@ def main():
                     expected_targets=expected_targets,
                     ack_wait_seconds=ACK_WAIT_SECONDS,
                     reports_dir=REPORTS_DIR,
-                    group=f"thermopile-{device_group}",
+                    group=device_group,
                 )
 
                 # Audit record is written only after the publish succeeds, so
