@@ -34,8 +34,14 @@ ENV_KEY_MQTT_BASE_TOPIC = "MQTT_BASE_TOPIC"
 ENV_KEY_STAGING_DIR = "STAGING_DIR"
 ENV_KEY_PROD_DIR = "PROD_DIR"
 ENV_KEY_BROKER_DB_PATH = "BROKER_DB_PATH"
+ENV_KEY_PM2_SERVICES = "PM2_SERVICES"
 APP_ENV_REQUIRED_KEYS = (ENV_KEY_MQTT_PORT, ENV_KEY_MQTT_USERNAME, ENV_KEY_MQTT_PASSWORD)
-AGENT_ENV_REQUIRED_KEYS = (ENV_KEY_MQTT_BASE_TOPIC, ENV_KEY_STAGING_DIR, ENV_KEY_PROD_DIR, ENV_KEY_BROKER_DB_PATH)
+AGENT_ENV_REQUIRED_KEYS = (ENV_KEY_MQTT_BASE_TOPIC, ENV_KEY_STAGING_DIR, ENV_KEY_PROD_DIR, ENV_KEY_BROKER_DB_PATH, ENV_KEY_PM2_SERVICES)
+
+# PM2_SERVICES is stored as a comma-separated list in agent.env so the same
+# ota_agent.py runs on every device type — each device's .env names its own
+# services, and the agent is device-agnostic.
+PM2_SERVICES_SEPARATOR = ","
 
 BROKER_DB_TABLE = "static_ip_config"
 BROKER_DB_COLUMN = "staticIp"
@@ -239,7 +245,7 @@ PM2_RESTART_VERB = "restart"
 PM2_DESCRIBE_TIMEOUT_SECS = 10
 PM2_RESTART_TIMEOUT_SECS = 30
 
-PM2_SERVICES_TO_RESTART = ("scheduler", "app", "MQTT_Control_Consumer")
+PM2_SERVICES_TO_RESTART = None     # populated from agent.env (PM2_SERVICES) in __main__
 PM2_AGENT_SERVICE = "ota"
 # Restarting the agent kills this process, so it waits for the ack to go out first.
 AGENT_RESTART_DELAY_IN_MS = 3000
@@ -1347,6 +1353,14 @@ if __name__ == "__main__":
 
     STAGING_DIR = Path(AGENT_ENV[ENV_KEY_STAGING_DIR])
     LIVE_CODE_DIR = Path(AGENT_ENV[ENV_KEY_PROD_DIR])
+
+    PM2_SERVICES_TO_RESTART = tuple(
+        name.strip()
+        for name in AGENT_ENV[ENV_KEY_PM2_SERVICES].split(PM2_SERVICES_SEPARATOR)
+        if name.strip()
+    )
+    if not PM2_SERVICES_TO_RESTART:
+        exit_with_config_error(f"{ENV_KEY_PM2_SERVICES} in {AGENT_ENV_PATH} must list at least one pm2 service")
 
     client = paho.Client(client_id="", userdata=None, protocol=paho.MQTTv5)
     client.username_pw_set(USER, PASSWORD)
