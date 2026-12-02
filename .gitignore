@@ -42,6 +42,8 @@ Thumbs.db
 # Server local/generated state (keep *.example.json templates tracked)
 server/reports/
 server/*.resolved.json
+server/targets.resolved-*.json
+server/agent_targets.resolved-*.json
 server/targets.config.json
 server/agent_targets.config.json
 server/agent_publisher.config.json
