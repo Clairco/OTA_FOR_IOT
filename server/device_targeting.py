@@ -8,6 +8,7 @@ publisher embeds in the manifest. It also prints a human-readable summary and
 asks for interactive confirmation before the publisher sends anything.
 """
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +26,13 @@ MANIFEST_KEY_MAC = "mac"
 
 MONGO_FIELD_NAME_DEFAULT = "sensorName"
 MONGO_FIELD_MAC_DEFAULT = "macAddress"
+
+# Canonical MAC form: six upper-hex pairs separated by colons. Mongo is filled
+# by the device app so most entries are well-formed, but a single hand-typed
+# row with a wrong separator or a missing pair would silently exclude nothing
+# in exclude-mode; we reject anything that doesn't match this shape at fetch
+# time instead of carrying it downstream.
+MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 
 MONGO_SERVER_SELECTION_TIMEOUT_MS = 5000
 
@@ -100,18 +108,33 @@ def fetch_devices(
                 pass
 
     devices = []
-    skipped = 0
+    skipped_missing = 0
+    skipped_malformed = 0
     for doc in docs:
         name = doc.get(name_field)
         mac = doc.get(mac_field)
         if not name or not mac:
-            skipped += 1
+            skipped_missing += 1
             continue
-        devices.append({"name": name, "mac": str(mac).upper()})
-    if skipped:
+        mac_norm = str(mac).strip().upper()
+        if not MAC_RE.fullmatch(mac_norm):
+            skipped_malformed += 1
+            print(
+                f"[warn] device '{name}' has malformed MAC '{mac}'; skipping",
+                file=sys.stderr,
+            )
+            continue
+        devices.append({"name": name, "mac": mac_norm})
+    if skipped_missing:
         print(
-            f"[warn] skipped {skipped}/{len(docs)} MongoDB document(s) "
+            f"[warn] skipped {skipped_missing}/{len(docs)} MongoDB document(s) "
             f"missing '{name_field}' or '{mac_field}' field",
+            file=sys.stderr,
+        )
+    if skipped_malformed:
+        print(
+            f"[warn] skipped {skipped_malformed}/{len(docs)} MongoDB document(s) "
+            f"with malformed MAC (expected AA:BB:CC:DD:EE:FF)",
             file=sys.stderr,
         )
     return devices
