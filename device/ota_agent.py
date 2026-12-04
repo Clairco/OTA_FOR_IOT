@@ -1,4 +1,5 @@
 import argparse
+import logging
 import os
 import shutil
 import tarfile
@@ -16,6 +17,12 @@ import uuid
 from pathlib import Path
 import paho.mqtt.client as paho
 from dotenv import dotenv_values
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("ota_agent")
 
 # ==============================
 # Configuration
@@ -43,7 +50,7 @@ EXIT_CODE_CONFIG_ERROR = 1
 
 
 def exit_with_config_error(message: str):
-    print(f"[error] {message}", file=sys.stderr)
+    logger.error(message)
     sys.exit(EXIT_CODE_CONFIG_ERROR)
 
 
@@ -69,7 +76,7 @@ def get_broker_from_db(db_path: str):
             return row[0]
         raise RuntimeError(f"No broker address found in {BROKER_DB_TABLE} table")
     except Exception as e:
-        print(f"[error] Failed to fetch MQTT_BROKER from DB ({db_path}): {e}", file=sys.stderr)
+        logger.error("Failed to fetch MQTT_BROKER from DB (%s): %s", db_path, e)
         sys.exit(EXIT_CODE_CONFIG_ERROR)
 
 
@@ -542,16 +549,16 @@ def publish_ack(client, status: str, **details):
 def restart_pm2_service():
     try:
         subprocess.run(["pm2", "restart", *PM2_SERVICES_TO_RESTART], check=True)
-        print(f"[info] PM2 service  restarted successfully.")
+        logger.info("PM2 service restarted successfully.")
     except subprocess.CalledProcessError as e:
-        print(f"[error] Failed to restart PM2 service: {e}")
+        logger.error("Failed to restart PM2 service: %s", e)
 
 
 def restart_agent_service():
     try:
         subprocess.run(["pm2", "restart", PM2_AGENT_SERVICE], check=True)
     except (subprocess.CalledProcessError, OSError) as e:
-        print(f"[error] Failed to restart the agent ({PM2_AGENT_SERVICE}): {e}")
+        logger.error("Failed to restart the agent (%s): %s", PM2_AGENT_SERVICE, e)
 
 
 def schedule_agent_restart():
@@ -561,7 +568,7 @@ def schedule_agent_restart():
     runs on a timer instead and kills this process once the ack is out.
     """
     threading.Timer(AGENT_RESTART_DELAY_IN_MS / MS_PER_SECOND, restart_agent_service).start()
-    print(f"[info] Agent restart ({PM2_AGENT_SERVICE}) scheduled in {AGENT_RESTART_DELAY_IN_MS} ms.")
+    logger.info("Agent restart (%s) scheduled in %s ms.", PM2_AGENT_SERVICE, AGENT_RESTART_DELAY_IN_MS)
 
 
 def check_pm2_service_reachable(service: str):
@@ -604,7 +611,7 @@ def schedule_agent_restart_with_failure_ack(client):
             if proc.returncode <= 0:
                 return
             reason = f"pm2 restart exit {proc.returncode}"
-        print(f"[error] {reason}")
+        logger.error(reason)
         publish_ack(
             client, ACK_STATUS_FAILED,
             **{
@@ -614,7 +621,7 @@ def schedule_agent_restart_with_failure_ack(client):
             },
         )
     threading.Timer(AGENT_RESTART_DELAY_IN_MS / MS_PER_SECOND, restart).start()
-    print(f"[info] Agent restart ({PM2_AGENT_SERVICE}) scheduled in {AGENT_RESTART_DELAY_IN_MS} ms.")
+    logger.info("Agent restart (%s) scheduled in %s ms.", PM2_AGENT_SERVICE, AGENT_RESTART_DELAY_IN_MS)
 
 
 # ==============================
@@ -639,9 +646,9 @@ def prune_agent_backups():
         if bak.is_file():
             try:
                 bak.unlink()
-                print(f"[info] Removed stale backup {bak.name}")
+                logger.info("Removed stale backup %s", bak.name)
             except OSError as e:
-                print(f"[warn] Could not remove stale backup {bak}: {e}")
+                logger.warning("Could not remove stale backup %s: %s", bak, e)
 
 
 def load_agent_env_patch(patch_path: Path):
@@ -760,12 +767,12 @@ def restore_agent_backups(script_was_swapped: bool, env_was_swapped: bool):
         try:
             os.replace(AGENT_SCRIPT_BAK, AGENT_SCRIPT_PATH)
         except OSError as e:
-            print(f"[error] Could not restore ota_agent.py from backup: {e}")
+            logger.error("Could not restore ota_agent.py from backup: %s", e)
     if env_was_swapped and AGENT_ENV_BAK.is_file():
         try:
             os.replace(AGENT_ENV_BAK, AGENT_ENV_PATH)
         except OSError as e:
-            print(f"[error] Could not restore agent.env from backup: {e}")
+            logger.error("Could not restore agent.env from backup: %s", e)
 
 
 def handle_agent_ota_complete(client, session_id: str):
@@ -1041,7 +1048,7 @@ def reset_session(session_id: str):
     skipped_sessions.discard(session_id)
 
 def on_connect(client, userdata, flags, rc, properties=None):
-    print("[info] Connected with result code", rc)
+    logger.info("Connected with result code %s", rc)
     for root in (TOPIC, AGENT_OTA_TOPIC):
         client.subscribe(f"{root}/+/{TOPIC_SEG_MANIFEST}", qos=MQTT_SUBSCRIBE_QOS)
         client.subscribe(f"{root}/+/{TOPIC_SEG_CHUNKS}/{TOPIC_SEG_META}/+", qos=MQTT_SUBSCRIBE_QOS)
@@ -1075,10 +1082,10 @@ def on_message(client, userdata, msg):
         try:
             manifest = json.loads(msg.payload.decode())
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            print(f"[warn] Dropping malformed manifest on {msg.topic}: {e}")
+            logger.warning("Dropping malformed manifest on %s: %s", msg.topic, e)
             return
         if not is_session_targeted(manifest.get(MANIFEST_KEY_TARGETS), MAC_ADDRESS):
-            print(f"[info] Session {session_id} does not target this device, skipping")
+            logger.info("Session %s does not target this device, skipping", session_id)
             skipped_sessions.add(session_id)
             return
         # Agent-OTA refuses to start while any other session is in flight: a
@@ -1086,7 +1093,7 @@ def on_message(client, userdata, msg):
         # self-update loses (publisher will retry).
         if kind == SESSION_KIND_AGENT and sessions:
             other = next(iter(sessions.values()))
-            print(f"[warn] Agent-OTA manifest arrived while {other.get(SESSION_KIND_KEY)} session is active, rejecting")
+            logger.warning("Agent-OTA manifest arrived while %s session is active, rejecting", other.get(SESSION_KIND_KEY))
             publish_agent_ack_failed(
                 client, ACK_STAGE_CONCURRENCY,
                 f"another session in progress ({other.get(SESSION_KIND_KEY)})",
@@ -1100,20 +1107,20 @@ def on_message(client, userdata, msg):
         if kind == SESSION_KIND_APP and sessions:
             active_ids = [sid for sid in sessions if sid != session_id]
             if active_ids:
-                print(f"[warn] App-OTA manifest {session_id} arrived while session(s) {active_ids} are still in flight; last to complete wins")
+                logger.warning("App-OTA manifest %s arrived while session(s) %s are still in flight; last to complete wins", session_id, active_ids)
         sessions[session_id] = {
             "manifest": manifest,
             "chunks": {},
             SESSION_KIND_KEY: kind,
         }
-        print(f"[info] New {kind} session {session_id}, expecting {manifest['total_chunks']} chunks")
+        logger.info("New %s session %s, expecting %s chunks", kind, session_id, manifest['total_chunks'])
 
     elif TOPIC_SEG_CHUNKS in topic_parts and topic_parts[-2] == TOPIC_SEG_DATA:
         if session_id not in sessions:
             return
         index = int(topic_parts[-1])
         sessions[session_id]["chunks"][index] = msg.payload
-        print(f"[info] Got chunk {index} for {session_id} ({len(msg.payload)} bytes)")
+        logger.info("Got chunk %s for %s (%s bytes)", index, session_id, len(msg.payload))
 
     elif topic_parts[-1] == TOPIC_SEG_COMPLETE:
         if session_id in skipped_sessions:
@@ -1122,11 +1129,11 @@ def on_message(client, userdata, msg):
         try:
             json.loads(msg.payload.decode())
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            print(f"[warn] Dropping malformed complete on {msg.topic}: {e}")
+            logger.warning("Dropping malformed complete on %s: %s", msg.topic, e)
             reset_session(session_id)
             return
         if session_id not in sessions:
-            print("[warn] Complete for unknown session")
+            logger.warning("Complete for unknown session")
             return
         if sessions[session_id].get(SESSION_KIND_KEY) == SESSION_KIND_AGENT:
             handle_agent_ota_complete(client, session_id)
@@ -1136,7 +1143,7 @@ def on_message(client, userdata, msg):
         received_chunks = session["chunks"]
 
         if len(received_chunks) != manifest["total_chunks"]:
-            print(f"[warn] Missing chunks: {len(received_chunks)}/{manifest['total_chunks']}")
+            logger.warning("Missing chunks: %s/%s", len(received_chunks), manifest['total_chunks'])
             reset_session(session_id)
             return
 
@@ -1144,10 +1151,10 @@ def on_message(client, userdata, msg):
 
         sha = hashlib.sha256(file_bytes).hexdigest()
         if sha != manifest["sha256"]:
-            print("[error] SHA256 mismatch! Aborting deployment.")
+            logger.error("SHA256 mismatch! Aborting deployment.")
             reset_session(session_id)
             return
-        print("[info] SHA256 verified OK.")
+        logger.info("SHA256 verified OK.")
 
         # Prepare staging directory
         if STAGING_DIR.exists():
@@ -1157,12 +1164,12 @@ def on_message(client, userdata, msg):
         tar_file = STAGING_DIR / manifest["filename"]
         with open(tar_file, "wb") as f:
             f.write(file_bytes)
-        print(f"[info] Saved OTA tarball to {tar_file}")
+        logger.info("Saved OTA tarball to %s", tar_file)
 
         # Extract safely into staging
         with tarfile.open(tar_file, "r:gz") as tar:
             safe_extract(tar, STAGING_DIR)
-        print(f"[info] Extracted into staging: {STAGING_DIR}")
+        logger.info("Extracted into staging: %s", STAGING_DIR)
 
         # Check that an app.env will exist and that the bundle's env patch is valid before touching anything
         device_env = LIVE_CODE_DIR / DEVICE_ENV_FILE
@@ -1170,7 +1177,7 @@ def on_message(client, userdata, msg):
             require_app_env_source(STAGING_DIR, LIVE_CODE_DIR)
             env_patch = load_env_patch(STAGING_DIR)
         except (RuntimeError, ValueError) as e:
-            print(f"[error] {e}. The current code keeps running.")
+            logger.error("%s. The current code keeps running.", e)
             publish_ack(client, ACK_STATUS_FAILED,
                         **{ACK_KEY_MODULE: ACK_MODULE_APP, ACK_KEY_REASON: str(e)})
             reset_session(session_id)
@@ -1186,22 +1193,22 @@ def on_message(client, userdata, msg):
                 LIVE_CODE_DIR.mkdir(parents=True, exist_ok=True)
                 create_app_env_from_bundle(STAGING_DIR / DEVICE_ENV_FILE, device_env)
             except OSError as e:
-                print(f"[error] Could not create {DEVICE_ENV_FILE}: {e}. The current code keeps running.")
+                logger.error("Could not create %s: %s. The current code keeps running.", DEVICE_ENV_FILE, e)
                 publish_ack(client, ACK_STATUS_FAILED,
                             **{ACK_KEY_MODULE: ACK_MODULE_APP,
                                ACK_KEY_REASON: f"{DEVICE_ENV_FILE} not created: {e}"})
                 reset_session(session_id)
                 return
-            print(f"[info] {DEVICE_ENV_FILE} created from the bundle")
+            logger.info("%s created from the bundle", DEVICE_ENV_FILE)
             if env_patch is not None:
                 env_patch_status = ENV_PATCH_STATUS_SKIPPED_ENV_CREATED
-                print(f"[info] {ENV_PATCH_FILE} skipped, {DEVICE_ENV_FILE} was just created")
+                logger.info("%s skipped, %s was just created", ENV_PATCH_FILE, DEVICE_ENV_FILE)
         elif env_patch is not None:
             if is_env_patch_targeted(env_patch, MAC_ADDRESS):
                 try:
                     env_changes = apply_env_patch(device_env, env_patch)
                 except OSError as e:
-                    print(f"[error] Could not apply {ENV_PATCH_FILE}: {e}. The current code keeps running.")
+                    logger.error("Could not apply %s: %s. The current code keeps running.", ENV_PATCH_FILE, e)
                     publish_ack(client, ACK_STATUS_FAILED,
                                 **{ACK_KEY_MODULE: ACK_MODULE_APP,
                                    ACK_KEY_REASON: f"{ENV_PATCH_FILE} not applied: {e}"})
@@ -1209,18 +1216,23 @@ def on_message(client, userdata, msg):
                     return
                 env_patch_status = ENV_PATCH_STATUS_APPLIED
                 if env_changes is not None:
-                    print(f"[info] {ENV_PATCH_FILE} applied to {DEVICE_ENV_FILE}: "
-                          f"added={env_changes['added']} updated={env_changes['updated']} removed={env_changes['removed']}")
+                    logger.info(
+                        "%s applied to %s: added=%s updated=%s removed=%s",
+                        ENV_PATCH_FILE, DEVICE_ENV_FILE,
+                        env_changes['added'], env_changes['updated'], env_changes['removed'],
+                    )
                 else:
-                    print(f"[info] {ENV_PATCH_FILE} applied to {DEVICE_ENV_FILE}: no changes")
+                    logger.info("%s applied to %s: no changes", ENV_PATCH_FILE, DEVICE_ENV_FILE)
             else:
                 env_patch_status = ENV_PATCH_STATUS_NOT_TARGETED
-                print(f"[info] {ENV_PATCH_FILE} does not target this device, {DEVICE_ENV_FILE} unchanged")
+                logger.info("%s does not target this device, %s unchanged", ENV_PATCH_FILE, DEVICE_ENV_FILE)
 
         missing_env_keys = find_missing_env_keys(STAGING_DIR, device_env)
         if missing_env_keys:
-            print(f"[warn] Device {DEVICE_ENV_FILE} lacks keys listed in {EXAMPLE_ENV_FILE}, "
-                  f"the code defaults will be used: {', '.join(missing_env_keys)}")
+            logger.warning(
+                "Device %s lacks keys listed in %s, the code defaults will be used: %s",
+                DEVICE_ENV_FILE, EXAMPLE_ENV_FILE, ', '.join(missing_env_keys),
+            )
 
         # Replace live code; put the old app.env back (or remove the new one) if that fails
         try:
@@ -1229,8 +1241,11 @@ def on_message(client, userdata, msg):
             if app_env_created:
                 device_env.unlink(missing_ok=True)
             env_restored = env_changes is not None and restore_env_backup(device_env)
-            print(f"[error] Replacing the live code failed: {e}"
-                  f"{f' ({DEVICE_ENV_FILE} restored from backup)' if env_restored else ''}")
+            logger.error(
+                "Replacing the live code failed: %s%s",
+                e,
+                f' ({DEVICE_ENV_FILE} restored from backup)' if env_restored else '',
+            )
             publish_ack(client, ACK_STATUS_FAILED,
                         **{ACK_KEY_MODULE: ACK_MODULE_APP,
                            ACK_KEY_REASON: f"replace failed: {e}"},
@@ -1283,8 +1298,7 @@ if __name__ == "__main__":
         client.tls_insecure_set(True)
         client.connect(BROKER, int(PORT))
     except Exception as e:
-        print(f"[error] MQTT connect failed: {e}", file=sys.stderr)
-        traceback.print_exc()
+        logger.exception("MQTT connect failed: %s", e)
         sys.exit(EXIT_CODE_CONFIG_ERROR)
 
     client.loop_forever()
