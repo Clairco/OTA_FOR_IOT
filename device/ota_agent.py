@@ -857,6 +857,7 @@ def handle_agent_ota_complete(client, session_id: str):
         return
 
     env_patch = None
+    env_patch_status = ENV_PATCH_STATUS_NONE
     if has_env_patch:
         try:
             env_patch = load_agent_env_patch(new_env_patch)
@@ -864,6 +865,13 @@ def handle_agent_ota_complete(client, session_id: str):
             publish_agent_ack_failed(client, ACK_STAGE_ENV_VALIDATION, str(e))
             reset_session(session_id)
             return
+        # Patch-level targeting: the manifest's targets gate the whole session,
+        # but a patch can narrow further via its own targets.macs. Drop the
+        # patch here when it excludes this device so the selfcheck env and the
+        # apply block below both skip it cleanly.
+        if not is_env_patch_targeted(env_patch, MAC_ADDRESS):
+            env_patch = None
+            env_patch_status = ENV_PATCH_STATUS_NOT_TARGETED
 
     prod_app_env = LIVE_CODE_DIR / DEVICE_ENV_FILE
     if not LIVE_CODE_DIR.is_dir() or not prod_app_env.is_file():
@@ -919,6 +927,7 @@ def handle_agent_ota_complete(client, session_id: str):
         elif env_patch is not None:
             env_patch_changes = apply_env_patch(AGENT_ENV_PATH, env_patch)
             env_swapped = env_patch_changes is not None
+            env_patch_status = ENV_PATCH_STATUS_APPLIED
     except Exception as e:
         restore_agent_backups(script_swapped, env_swapped)
         publish_agent_ack_failed(
@@ -934,7 +943,8 @@ def handle_agent_ota_complete(client, session_id: str):
             ACK_KEY_MODULE: ACK_MODULE_AGENT,
             "script_replaced": has_script,
             "env_replaced": has_env,
-            "env_patch_applied": has_env_patch,
+            "env_patch_applied": env_patch_status == ENV_PATCH_STATUS_APPLIED,
+            "env_patch_status": env_patch_status,
             "env_changes": env_patch_changes,
         },
     )
