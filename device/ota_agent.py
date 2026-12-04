@@ -172,7 +172,8 @@ NOT_DEPLOYED_PATHS = frozenset({ENV_PATCH_FILE})
 
 ACK_TOPIC = "OTA/ack"
 ACK_QOS = 2
-ACK_STATUS_UPDATED = "updated"
+ACK_STATUS_UPDATED = "updated"      # swap succeeded, restart scheduled (not yet confirmed)
+ACK_STATUS_CONFIRMED = "confirmed"  # new agent reached on_connect: update is done
 ACK_STATUS_FAILED = "failed"
 
 # Ack payload discriminator so the server can tell the two pipelines apart.
@@ -194,6 +195,17 @@ ACK_STAGE_REPLACE = "replace"
 ACK_STAGE_PM2_REACHABLE = "pm2_reachable"
 ACK_STAGE_PM2_RESTART = "pm2_restart"
 ACK_STAGE_CONCURRENCY = "concurrency"
+ACK_STAGE_CONFIRMATION = "confirmation"   # new agent came up successfully
+ACK_STAGE_ROLLBACK = "rollback"           # new agent never reached on_connect; reverted
+
+# Confirmation of an agent self-update. The swap is only considered final once
+# the new agent reaches on_connect. Until then, a pending-state file tracks the
+# in-flight update across restarts; if it doesn't resolve within these bounds
+# the old script/env are restored from .bak.
+AGENT_OTA_PENDING_FILE = "agent_ota_pending.json"
+AGENT_OTA_ROLLBACK_FILE = "agent_ota_rollback.json"
+AGENT_OTA_CONFIRMATION_MAX_RESTARTS = 3
+AGENT_OTA_CONFIRMATION_TIMEOUT_SECONDS = 180
 
 # Manifest 'targets' block: lets the publisher deploy to a subset of the group.
 #   {"mode": "all"}                            -> everyone in the group
@@ -262,6 +274,9 @@ AGENT_BUNDLE_ENV_PATCH = "agent_env_patch.json"
 AGENT_SCRIPT_PATH = AGENT_DIR / AGENT_BUNDLE_SCRIPT
 AGENT_SCRIPT_BAK = AGENT_SCRIPT_PATH.with_name(AGENT_BUNDLE_SCRIPT + ENV_BACKUP_SUFFIX)
 AGENT_ENV_BAK = AGENT_ENV_PATH.with_name(AGENT_ENV_PATH.name + ENV_BACKUP_SUFFIX)
+
+AGENT_OTA_PENDING_PATH = AGENT_DIR / AGENT_OTA_PENDING_FILE
+AGENT_OTA_ROLLBACK_PATH = AGENT_DIR / AGENT_OTA_ROLLBACK_FILE
 
 # Selfcheck: spawn the candidate ota_agent.py with --selfcheck so it validates
 # imports, both env files, and MQTT connectivity before we commit the swap. A
@@ -796,6 +811,168 @@ def restore_agent_backups(script_was_swapped: bool, env_was_swapped: bool):
             logger.error("Could not restore agent.env from backup: %s", e)
 
 
+# ==============================
+# Agent-OTA confirmation / rollback
+# ==============================
+# The swap and pm2 restart together don't prove the new agent works: a broken
+# script, bad env, or MQTT regression can leave pm2 crash-looping a dead agent.
+# We only treat the update as final when the new agent reaches on_connect. A
+# pending-state file survives restarts so each spawn can count attempts and the
+# current agent can tell whether it's running post-swap or steady-state.
+
+def write_pending_update(session_id: str, script_swapped: bool, env_swapped: bool):
+    """Record an agent-OTA swap as pending confirmation. Called just before pm2 restart."""
+    state = {
+        "session_id": session_id,
+        "device_mac": MAC_ADDRESS,
+        "started_at": time.time(),
+        "restart_count": 0,
+        "script_swapped": script_swapped,
+        "env_swapped": env_swapped,
+    }
+    AGENT_OTA_PENDING_PATH.write_text(json.dumps(state))
+
+
+def read_pending_update():
+    """Return the pending-state dict, or None if no update is in flight / file is unreadable."""
+    if not AGENT_OTA_PENDING_PATH.is_file():
+        return None
+    try:
+        return json.loads(AGENT_OTA_PENDING_PATH.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning("Pending-update state unreadable, discarding: %s", e)
+        try:
+            AGENT_OTA_PENDING_PATH.unlink()
+        except OSError:
+            pass
+        return None
+
+
+def clear_pending_update():
+    """Delete the pending-state file. Safe to call when it doesn't exist."""
+    try:
+        AGENT_OTA_PENDING_PATH.unlink(missing_ok=True)
+    except OSError as e:
+        logger.warning("Could not clear pending-update state: %s", e)
+
+
+def write_rollback_marker(pending: dict, reason: str):
+    """Record that a rollback happened so the restored agent can ack it after reconnect."""
+    marker = {
+        "session_id": pending.get("session_id"),
+        "device_mac": pending.get("device_mac"),
+        "reason": reason,
+    }
+    try:
+        AGENT_OTA_ROLLBACK_PATH.write_text(json.dumps(marker))
+    except OSError as e:
+        logger.error("Could not write rollback marker: %s", e)
+
+
+def read_rollback_marker():
+    if not AGENT_OTA_ROLLBACK_PATH.is_file():
+        return None
+    try:
+        return json.loads(AGENT_OTA_ROLLBACK_PATH.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning("Rollback marker unreadable, discarding: %s", e)
+        try:
+            AGENT_OTA_ROLLBACK_PATH.unlink()
+        except OSError:
+            pass
+        return None
+
+
+def clear_rollback_marker():
+    try:
+        AGENT_OTA_ROLLBACK_PATH.unlink(missing_ok=True)
+    except OSError as e:
+        logger.warning("Could not clear rollback marker: %s", e)
+
+
+def perform_agent_rollback(pending: dict, reason: str):
+    """Restore the pre-swap script/env, record the rollback, and let pm2 restart us."""
+    logger.error("Rolling back agent OTA (session=%s): %s", pending.get("session_id"), reason)
+    restore_agent_backups(
+        bool(pending.get("script_swapped")),
+        bool(pending.get("env_swapped")),
+    )
+    write_rollback_marker(pending, reason)
+    clear_pending_update()
+
+
+def check_pending_update_on_startup():
+    """
+    Called at the very start of __main__, before env loading, so even a
+    crash-looping new agent gets caught: each spawn increments the counter,
+    and once limits are exceeded we restore the backups and exit so pm2 picks
+    up the restored code.
+    """
+    pending = read_pending_update()
+    if pending is None:
+        return
+    pending["restart_count"] = int(pending.get("restart_count", 0)) + 1
+    elapsed = time.time() - float(pending.get("started_at", 0))
+    over_restart_limit = pending["restart_count"] > AGENT_OTA_CONFIRMATION_MAX_RESTARTS
+    over_time_limit = elapsed > AGENT_OTA_CONFIRMATION_TIMEOUT_SECONDS
+    if over_restart_limit or over_time_limit:
+        reason = (
+            f"no confirmation after {pending['restart_count']} restart(s), "
+            f"{elapsed:.0f}s elapsed"
+        )
+        perform_agent_rollback(pending, reason)
+        # Exit so pm2 brings us back up running the restored script.
+        sys.exit(EXIT_CODE_CONFIG_ERROR)
+    try:
+        AGENT_OTA_PENDING_PATH.write_text(json.dumps(pending))
+    except OSError as e:
+        logger.warning("Could not update pending-state counter: %s", e)
+    logger.info(
+        "Agent-OTA pending confirmation (session=%s, attempt %s/%s)",
+        pending.get("session_id"),
+        pending["restart_count"],
+        AGENT_OTA_CONFIRMATION_MAX_RESTARTS,
+    )
+
+
+def publish_confirmation_if_pending(client):
+    """
+    After a successful MQTT connect, finalise any pending agent-OTA swap: the
+    swap is now proven to work, so the .bak files are removed and a
+    confirmation ack is sent. Also publishes a rollback failure ack if the
+    previous boot rolled us back.
+    """
+    pending = read_pending_update()
+    if pending is not None:
+        clear_pending_update()
+        prune_agent_backups()
+        publish_ack(
+            client, ACK_STATUS_CONFIRMED,
+            **{
+                ACK_KEY_MODULE: ACK_MODULE_AGENT,
+                ACK_KEY_STAGE: ACK_STAGE_CONFIRMATION,
+                "session_id": pending.get("session_id"),
+            },
+        )
+        logger.info("Agent-OTA confirmed (session=%s)", pending.get("session_id"))
+    rollback = read_rollback_marker()
+    if rollback is not None:
+        clear_rollback_marker()
+        publish_ack(
+            client, ACK_STATUS_FAILED,
+            **{
+                ACK_KEY_MODULE: ACK_MODULE_AGENT,
+                ACK_KEY_STAGE: ACK_STAGE_ROLLBACK,
+                ACK_KEY_REASON: rollback.get("reason", "rolled back"),
+                "session_id": rollback.get("session_id"),
+            },
+        )
+        logger.warning(
+            "Reported agent-OTA rollback (session=%s): %s",
+            rollback.get("session_id"), rollback.get("reason"),
+        )
+
+
 def handle_agent_ota_complete(client, session_id: str):
     """
     Full agent-OTA pipeline from a verified-complete session: SHA check,
@@ -949,6 +1126,15 @@ def handle_agent_ota_complete(client, session_id: str):
         },
     )
 
+    # Mark the swap as pending confirmation before the restart. The new agent
+    # finalises it on its first successful on_connect (or is rolled back on the
+    # startup gate if it never gets that far).
+    write_pending_update(
+        session_id,
+        script_swapped=script_swapped,
+        env_swapped=env_swapped or env_patch_status == ENV_PATCH_STATUS_APPLIED,
+    )
+
     reset_session(session_id)
     schedule_agent_restart_with_failure_ack(client)
 
@@ -1085,6 +1271,7 @@ def on_connect(client, userdata, flags, rc, properties=None):
         client.subscribe(f"{root}/+/{TOPIC_SEG_CHUNKS}/{TOPIC_SEG_META}/+", qos=MQTT_SUBSCRIBE_QOS)
         client.subscribe(f"{root}/+/{TOPIC_SEG_CHUNKS}/{TOPIC_SEG_DATA}/+", qos=MQTT_SUBSCRIBE_QOS)
         client.subscribe(f"{root}/+/{TOPIC_SEG_COMPLETE}", qos=MQTT_SUBSCRIBE_QOS)
+    publish_confirmation_if_pending(client)
 
 def on_message(client, userdata, msg):
     # Topic layouts (session_id is a UUID from the publisher):
@@ -1307,6 +1494,10 @@ if __name__ == "__main__":
     # live broker, envs, or the main loop, so it exits here.
     if SELFCHECK_FLAG in sys.argv:
         sys.exit(run_selfcheck(sys.argv))
+
+    # Before env loading (which may fail on a bad swap), count this spawn
+    # against any pending agent-OTA; roll back if the limits are exceeded.
+    check_pending_update_on_startup()
 
     APP_ENV = load_required_env(APP_ENV_PATH, APP_ENV_REQUIRED_KEYS)
     AGENT_ENV = load_required_env(AGENT_ENV_PATH, AGENT_ENV_REQUIRED_KEYS)
