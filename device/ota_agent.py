@@ -26,7 +26,9 @@ from dotenv import dotenv_values
 # Paths are relative to this file so the agent works from any working directory (pm2, systemd).
 AGENT_DIR = Path(__file__).resolve().parent
 AGENT_ENV_PATH = AGENT_DIR / "agent.env"          # agent-only settings: topic and directories
-APP_ENV_PATH = AGENT_DIR / "prod" / "app.env"     # app settings; the MQTT credentials are shared from here
+# app.env lives in the deployed app directory; its path is derived at startup
+# from AGENT_ENV[PROD_DIR] so a single source of truth governs where app code
+# and its env live.
 
 # Logging
 LOG_DIR = AGENT_DIR / "logs"
@@ -1499,17 +1501,21 @@ if __name__ == "__main__":
     # against any pending agent-OTA; roll back if the limits are exceeded.
     check_pending_update_on_startup()
 
-    APP_ENV = load_required_env(APP_ENV_PATH, APP_ENV_REQUIRED_KEYS)
+    # agent.env defines where the deployed app lives; app.env is loaded from
+    # that directory, so a single PROD_DIR setting governs both.
     AGENT_ENV = load_required_env(AGENT_ENV_PATH, AGENT_ENV_REQUIRED_KEYS)
+
+    STAGING_DIR = Path(AGENT_ENV[ENV_KEY_STAGING_DIR])
+    LIVE_CODE_DIR = Path(AGENT_ENV[ENV_KEY_PROD_DIR])
+    APP_ENV_PATH = LIVE_CODE_DIR / DEVICE_ENV_FILE
+
+    APP_ENV = load_required_env(APP_ENV_PATH, APP_ENV_REQUIRED_KEYS)
 
     BROKER = get_broker_from_db(AGENT_ENV[ENV_KEY_BROKER_DB_PATH])
     PORT = APP_ENV[ENV_KEY_MQTT_PORT]
     USER = APP_ENV[ENV_KEY_MQTT_USERNAME]
     PASSWORD = APP_ENV[ENV_KEY_MQTT_PASSWORD]
     TOPIC = AGENT_ENV[ENV_KEY_MQTT_BASE_TOPIC]
-
-    STAGING_DIR = Path(AGENT_ENV[ENV_KEY_STAGING_DIR])
-    LIVE_CODE_DIR = Path(AGENT_ENV[ENV_KEY_PROD_DIR])
 
     client = paho.Client(client_id="", userdata=None, protocol=paho.MQTTv5)
     client.username_pw_set(USER, PASSWORD)
