@@ -186,6 +186,10 @@ TOPIC_SEG_CHUNKS = "chunks"
 TOPIC_SEG_META = "meta"
 TOPIC_SEG_DATA = "data"
 
+# MQTT QoS 1 (at-least-once) for subscriptions: ensures the broker retries
+# delivery until the client acks, so OTA messages aren't silently dropped.
+MQTT_SUBSCRIBE_QOS = 1
+
 # Minimum trailing-segment counts after split('/'), used to safely index
 # negative offsets when parsing the topic. For manifest/complete the tail is
 # [session_id, suffix] (2 segments); for chunks it is
@@ -1039,10 +1043,10 @@ def reset_session(session_id: str):
 def on_connect(client, userdata, flags, rc, properties=None):
     print("[info] Connected with result code", rc)
     for root in (TOPIC, AGENT_OTA_TOPIC):
-        client.subscribe(f"{root}/+/{TOPIC_SEG_MANIFEST}")
-        client.subscribe(f"{root}/+/{TOPIC_SEG_CHUNKS}/{TOPIC_SEG_META}/+")
-        client.subscribe(f"{root}/+/{TOPIC_SEG_CHUNKS}/{TOPIC_SEG_DATA}/+")
-        client.subscribe(f"{root}/+/{TOPIC_SEG_COMPLETE}")
+        client.subscribe(f"{root}/+/{TOPIC_SEG_MANIFEST}", qos=MQTT_SUBSCRIBE_QOS)
+        client.subscribe(f"{root}/+/{TOPIC_SEG_CHUNKS}/{TOPIC_SEG_META}/+", qos=MQTT_SUBSCRIBE_QOS)
+        client.subscribe(f"{root}/+/{TOPIC_SEG_CHUNKS}/{TOPIC_SEG_DATA}/+", qos=MQTT_SUBSCRIBE_QOS)
+        client.subscribe(f"{root}/+/{TOPIC_SEG_COMPLETE}", qos=MQTT_SUBSCRIBE_QOS)
 
 def on_message(client, userdata, msg):
     # Topic layouts (session_id is a UUID from the publisher):
