@@ -345,21 +345,64 @@ def safe_extract(tar: tarfile.TarFile, path: Path):
 # ==============================
 # Replace live code
 # ==============================
+# Suffix appended to LIVE_CODE_DIR's name to form the backup directory next to
+# it. A rename-based swap means a mid-swap failure (or a future post-restart
+# rollback trigger) can restore the previous tree by moving this back.
+LIVE_CODE_BAK_SUFFIX = ".bak"
+
+
+def live_code_bak_path(live: Path) -> Path:
+    return live.with_name(live.name + LIVE_CODE_BAK_SUFFIX)
+
+
 def replace_live_code(staging: Path, live: Path):
-    live.mkdir(parents=True, exist_ok=True)
-    for item in live.iterdir():
-        if item.name in PRESERVED_PATHS:
-            continue
-        if item.is_file() or item.is_symlink():
-            item.unlink()
-        else:
-            shutil.rmtree(item)
-    for item in staging.iterdir():
-        if item.name in PRESERVED_PATHS:      # never let the bundle overwrite them
-            continue
-        if item.name in NOT_DEPLOYED_PATHS:   # agent instructions, not code
-            continue
-        shutil.move(str(item), str(live / item.name))
+    """
+    Swap the current live code with the staged bundle. The previous tree is
+    renamed to <live>.bak first so a mid-swap failure can restore it; on
+    success the backup is left in place so an external rollback can use it.
+    Device-owned paths in PRESERVED_PATHS are carried back from the backup
+    into the new live/ untouched.
+    """
+    bak = live_code_bak_path(live)
+    had_existing = live.exists() and any(live.iterdir())
+
+    # Clear any stale .bak from a prior cycle so the rename below is unambiguous.
+    if bak.exists():
+        shutil.rmtree(bak)
+
+    if had_existing:
+        os.rename(live, bak)
+    elif live.exists():
+        # Empty directory: drop it so the mkdir below owns a fresh inode.
+        live.rmdir()
+
+    try:
+        live.mkdir(parents=True)
+        if had_existing:
+            # Carry device-owned entries forward. These are never in the bundle.
+            for item in bak.iterdir():
+                if item.name in PRESERVED_PATHS:
+                    shutil.move(str(item), str(live / item.name))
+        for item in staging.iterdir():
+            if item.name in PRESERVED_PATHS:      # never let the bundle overwrite them
+                continue
+            if item.name in NOT_DEPLOYED_PATHS:   # agent instructions, not code
+                continue
+            shutil.move(str(item), str(live / item.name))
+    except Exception:
+        # Roll back: wipe whatever partial live/ we built and move the backup
+        # back under the original name so the caller sees the pre-swap state.
+        try:
+            if live.exists():
+                shutil.rmtree(live)
+        except OSError as cleanup_err:
+            logger.error("Could not clean partial live-code directory: %s", cleanup_err)
+        if had_existing:
+            try:
+                os.rename(bak, live)
+            except OSError as restore_err:
+                logger.error("Could not restore live-code backup after failed swap: %s", restore_err)
+        raise
 
 # ==============================
 # Device app.env checks
