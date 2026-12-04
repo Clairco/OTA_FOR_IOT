@@ -8,6 +8,7 @@ import hashlib
 import platform
 import re
 import subprocess
+import signal
 import sys
 import threading
 import traceback
@@ -149,6 +150,8 @@ ACK_STATUS_FAILED = "failed"
 
 # Ack payload discriminator so the server can tell the two pipelines apart.
 ACK_KEY_MODULE = "module"
+ACK_KEY_SESSION_ID = "session_id"    # every ack carries the publisher's session UUID so the server can correlate
+ACK_KEY_FILENAME = "filename"        # bundle filename from the manifest, or None for failures before the manifest was readable
 ACK_MODULE_APP = "app"               # normal OTA that replaces LIVE_CODE_DIR
 ACK_MODULE_AGENT = "ota_agent"       # agent self-update pipeline
 # Which step of the agent-OTA flow failed. Sent only on failures so the server
@@ -532,8 +535,14 @@ def restore_env_backup(env_path: Path) -> bool:
 # ==============================
 # Acknowledgement
 # ==============================
-def publish_ack(client, status: str, **details):
-    payload = {"mac": MAC_ADDRESS, "status": status, **details}
+def publish_ack(client, status: str, session_id, filename, **details):
+    payload = {
+        "mac": MAC_ADDRESS,
+        ACK_KEY_SESSION_ID: session_id,
+        ACK_KEY_FILENAME: filename,
+        "status": status,
+        **details,
+    }
     client.publish(ACK_TOPIC, payload=json.dumps(payload), qos=ACK_QOS)
 
 # ==============================
@@ -582,7 +591,7 @@ def check_pm2_service_reachable(service: str):
         return False, f"pm2 describe failed: {type(e).__name__}"
 
 
-def schedule_agent_restart_with_failure_ack(client):
+def schedule_agent_restart_with_failure_ack(client, session_id, filename):
     """
     Agent-OTA variant of the restart: on failure (pm2 call errors or exits
     with a positive status), emit a correction ack with stage=pm2_restart.
@@ -591,6 +600,10 @@ def schedule_agent_restart_with_failure_ack(client):
     restart. The pm2 CLI we spawn here is detached into its own process group
     so that signal does not sweep it up; a negative returncode (signal death)
     is still treated as success in case the detach does not take effect.
+
+    session_id and filename are captured here so the restart-failure ack can
+    be correlated with the originating deployment, even though the session
+    state has been reset by the time this timer fires.
     """
     def restart():
         try:
@@ -606,7 +619,7 @@ def schedule_agent_restart_with_failure_ack(client):
             reason = f"pm2 restart exit {proc.returncode}"
         print(f"[error] {reason}")
         publish_ack(
-            client, ACK_STATUS_FAILED,
+            client, ACK_STATUS_FAILED, session_id, filename,
             **{
                 ACK_KEY_MODULE: ACK_MODULE_AGENT,
                 ACK_KEY_STAGE: ACK_STAGE_PM2_RESTART,
@@ -620,10 +633,10 @@ def schedule_agent_restart_with_failure_ack(client):
 # ==============================
 # Agent OTA pipeline
 # ==============================
-def publish_agent_ack_failed(client, stage: str, reason: str, **extras):
+def publish_agent_ack_failed(client, session_id, filename, stage: str, reason: str, **extras):
     """Agent-OTA failure ack: stage and reason are mandatory, module is fixed."""
     publish_ack(
-        client, ACK_STATUS_FAILED,
+        client, ACK_STATUS_FAILED, session_id, filename,
         **{ACK_KEY_MODULE: ACK_MODULE_AGENT, ACK_KEY_STAGE: stage, ACK_KEY_REASON: reason},
         **extras,
     )
@@ -780,19 +793,21 @@ def handle_agent_ota_complete(client, session_id: str):
     if not sess:
         return
     manifest = sess["manifest"]
+    bundle_filename = manifest.get("filename")
+
+    def fail(stage, reason, **extras):
+        publish_agent_ack_failed(client, session_id, bundle_filename, stage, reason, **extras)
 
     if len(sess["chunks"]) != manifest["total_chunks"]:
-        publish_agent_ack_failed(
-            client, ACK_STAGE_CHUNKS_MISSING,
-            f"missing chunks: {len(sess['chunks'])}/{manifest['total_chunks']}",
-        )
+        fail(ACK_STAGE_CHUNKS_MISSING,
+             f"missing chunks: {len(sess['chunks'])}/{manifest['total_chunks']}")
         reset_session(session_id)
         return
 
     file_bytes = b"".join(sess["chunks"][i] for i in range(manifest["total_chunks"]))
     sha = hashlib.sha256(file_bytes).hexdigest()
     if sha != manifest["sha256"]:
-        publish_agent_ack_failed(client, ACK_STAGE_SHA, "sha256 mismatch")
+        fail(ACK_STAGE_SHA, "sha256 mismatch")
         reset_session(session_id)
         return
 
@@ -805,7 +820,7 @@ def handle_agent_ota_complete(client, session_id: str):
         with tarfile.open(tar_file, "r:gz") as tar:
             safe_extract(tar, AGENT_OTA_STAGING_DIR)
     except Exception as e:
-        publish_agent_ack_failed(client, ACK_STAGE_EXTRACT, f"extract failed: {type(e).__name__}: {e}")
+        fail(ACK_STAGE_EXTRACT, f"extract failed: {type(e).__name__}: {e}")
         reset_session(session_id)
         return
 
@@ -817,14 +832,12 @@ def handle_agent_ota_complete(client, session_id: str):
     has_env_patch = new_env_patch.is_file()
 
     if has_env and has_env_patch:
-        publish_agent_ack_failed(
-            client, ACK_STAGE_BUNDLE_SHAPE,
-            f"{AGENT_BUNDLE_ENV} and {AGENT_BUNDLE_ENV_PATCH} are mutually exclusive",
-        )
+        fail(ACK_STAGE_BUNDLE_SHAPE,
+             f"{AGENT_BUNDLE_ENV} and {AGENT_BUNDLE_ENV_PATCH} are mutually exclusive")
         reset_session(session_id)
         return
     if not (has_script or has_env or has_env_patch):
-        publish_agent_ack_failed(client, ACK_STAGE_BUNDLE_SHAPE, "bundle has nothing to apply")
+        fail(ACK_STAGE_BUNDLE_SHAPE, "bundle has nothing to apply")
         reset_session(session_id)
         return
 
@@ -833,16 +846,14 @@ def handle_agent_ota_complete(client, session_id: str):
         try:
             env_patch = load_agent_env_patch(new_env_patch)
         except ValueError as e:
-            publish_agent_ack_failed(client, ACK_STAGE_ENV_VALIDATION, str(e))
+            fail(ACK_STAGE_ENV_VALIDATION, str(e))
             reset_session(session_id)
             return
 
     prod_app_env = LIVE_CODE_DIR / DEVICE_ENV_FILE
     if not LIVE_CODE_DIR.is_dir() or not prod_app_env.is_file():
-        publish_agent_ack_failed(
-            client, ACK_STAGE_PROD_DIR_CHECK,
-            f"PROD_DIR missing or has no {DEVICE_ENV_FILE}: {LIVE_CODE_DIR}",
-        )
+        fail(ACK_STAGE_PROD_DIR_CHECK,
+             f"PROD_DIR missing or has no {DEVICE_ENV_FILE}: {LIVE_CODE_DIR}")
         reset_session(session_id)
         return
 
@@ -854,10 +865,8 @@ def handle_agent_ota_complete(client, session_id: str):
             AGENT_OTA_STAGING_DIR, new_env, env_patch, has_env,
         )
     except Exception as e:
-        publish_agent_ack_failed(
-            client, ACK_STAGE_ENV_VALIDATION,
-            f"effective agent.env preparation failed: {type(e).__name__}: {e}",
-        )
+        fail(ACK_STAGE_ENV_VALIDATION,
+             f"effective agent.env preparation failed: {type(e).__name__}: {e}")
         reset_session(session_id)
         return
 
@@ -868,13 +877,13 @@ def handle_agent_ota_complete(client, session_id: str):
     selfcheck_script = new_script if has_script else AGENT_SCRIPT_PATH
     rc, reason = run_candidate_selfcheck(selfcheck_script, effective_agent_env, prod_app_env)
     if rc != SELFCHECK_EXIT_OK:
-        publish_agent_ack_failed(client, ACK_STAGE_SELFCHECK, reason)
+        fail(ACK_STAGE_SELFCHECK, reason)
         reset_session(session_id)
         return
 
     pm2_ok, pm2_detail = check_pm2_service_reachable(PM2_AGENT_SERVICE)
     if not pm2_ok:
-        publish_agent_ack_failed(client, ACK_STAGE_PM2_REACHABLE, pm2_detail)
+        fail(ACK_STAGE_PM2_REACHABLE, pm2_detail)
         reset_session(session_id)
         return
 
@@ -893,15 +902,12 @@ def handle_agent_ota_complete(client, session_id: str):
             env_swapped = env_patch_changes is not None
     except Exception as e:
         restore_agent_backups(script_swapped, env_swapped)
-        publish_agent_ack_failed(
-            client, ACK_STAGE_REPLACE,
-            f"swap failed: {type(e).__name__}: {e}",
-        )
+        fail(ACK_STAGE_REPLACE, f"swap failed: {type(e).__name__}: {e}")
         reset_session(session_id)
         return
 
     publish_ack(
-        client, ACK_STATUS_UPDATED,
+        client, ACK_STATUS_UPDATED, session_id, bundle_filename,
         **{
             ACK_KEY_MODULE: ACK_MODULE_AGENT,
             "script_replaced": has_script,
@@ -912,7 +918,7 @@ def handle_agent_ota_complete(client, session_id: str):
     )
 
     reset_session(session_id)
-    schedule_agent_restart_with_failure_ack(client)
+    schedule_agent_restart_with_failure_ack(client, session_id, bundle_filename)
 
 
 
@@ -1088,7 +1094,8 @@ def on_message(client, userdata, msg):
             other = next(iter(sessions.values()))
             print(f"[warn] Agent-OTA manifest arrived while {other.get(SESSION_KIND_KEY)} session is active, rejecting")
             publish_agent_ack_failed(
-                client, ACK_STAGE_CONCURRENCY,
+                client, session_id, manifest.get("filename"),
+                ACK_STAGE_CONCURRENCY,
                 f"another session in progress ({other.get(SESSION_KIND_KEY)})",
             )
             skipped_sessions.add(session_id)
@@ -1133,6 +1140,7 @@ def on_message(client, userdata, msg):
             return
         session = sessions[session_id]
         manifest = session["manifest"]
+        bundle_filename = manifest.get("filename")
         received_chunks = session["chunks"]
 
         if len(received_chunks) != manifest["total_chunks"]:
@@ -1171,7 +1179,7 @@ def on_message(client, userdata, msg):
             env_patch = load_env_patch(STAGING_DIR)
         except (RuntimeError, ValueError) as e:
             print(f"[error] {e}. The current code keeps running.")
-            publish_ack(client, ACK_STATUS_FAILED,
+            publish_ack(client, ACK_STATUS_FAILED, session_id, bundle_filename,
                         **{ACK_KEY_MODULE: ACK_MODULE_APP, ACK_KEY_REASON: str(e)})
             reset_session(session_id)
             return
@@ -1187,7 +1195,7 @@ def on_message(client, userdata, msg):
                 create_app_env_from_bundle(STAGING_DIR / DEVICE_ENV_FILE, device_env)
             except OSError as e:
                 print(f"[error] Could not create {DEVICE_ENV_FILE}: {e}. The current code keeps running.")
-                publish_ack(client, ACK_STATUS_FAILED,
+                publish_ack(client, ACK_STATUS_FAILED, session_id, bundle_filename,
                             **{ACK_KEY_MODULE: ACK_MODULE_APP,
                                ACK_KEY_REASON: f"{DEVICE_ENV_FILE} not created: {e}"})
                 reset_session(session_id)
@@ -1202,7 +1210,7 @@ def on_message(client, userdata, msg):
                     env_changes = apply_env_patch(device_env, env_patch)
                 except OSError as e:
                     print(f"[error] Could not apply {ENV_PATCH_FILE}: {e}. The current code keeps running.")
-                    publish_ack(client, ACK_STATUS_FAILED,
+                    publish_ack(client, ACK_STATUS_FAILED, session_id, bundle_filename,
                                 **{ACK_KEY_MODULE: ACK_MODULE_APP,
                                    ACK_KEY_REASON: f"{ENV_PATCH_FILE} not applied: {e}"})
                     reset_session(session_id)
@@ -1231,14 +1239,14 @@ def on_message(client, userdata, msg):
             env_restored = env_changes is not None and restore_env_backup(device_env)
             print(f"[error] Replacing the live code failed: {e}"
                   f"{f' ({DEVICE_ENV_FILE} restored from backup)' if env_restored else ''}")
-            publish_ack(client, ACK_STATUS_FAILED,
+            publish_ack(client, ACK_STATUS_FAILED, session_id, bundle_filename,
                         **{ACK_KEY_MODULE: ACK_MODULE_APP,
                            ACK_KEY_REASON: f"replace failed: {e}"},
                         env_restored=env_restored)
             reset_session(session_id)
             return
 
-        publish_ack(client, ACK_STATUS_UPDATED,
+        publish_ack(client, ACK_STATUS_UPDATED, session_id, bundle_filename,
                     **{ACK_KEY_MODULE: ACK_MODULE_APP},
                     missing_env_keys=missing_env_keys,
                     env_patch=env_patch_status, env_changes=env_changes,
@@ -1287,4 +1295,13 @@ if __name__ == "__main__":
         traceback.print_exc()
         sys.exit(EXIT_CODE_CONFIG_ERROR)
 
-    client.loop_forever()
+    # pm2 restart (used by the agent self-update flow) sends SIGINT then
+    # SIGTERM. Handle both so shutdown is quiet in the logs and paho gets to
+    # send a clean MQTT DISCONNECT instead of just dropping the TCP socket.
+    signal.signal(signal.SIGTERM, lambda *_: client.disconnect())
+    try:
+        client.loop_forever()
+    except KeyboardInterrupt:
+        print("[info] Shutting down on signal.")
+    finally:
+        client.disconnect()
