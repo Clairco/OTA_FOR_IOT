@@ -1,5 +1,6 @@
 import argparse
 import logging
+import logging.handlers
 import os
 import shutil
 import tarfile
@@ -18,12 +19,6 @@ from pathlib import Path
 import paho.mqtt.client as paho
 from dotenv import dotenv_values
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-logger = logging.getLogger("ota_agent")
-
 # ==============================
 # Configuration
 # ==============================
@@ -32,6 +27,32 @@ logger = logging.getLogger("ota_agent")
 AGENT_DIR = Path(__file__).resolve().parent
 AGENT_ENV_PATH = AGENT_DIR / "agent.env"          # agent-only settings: topic and directories
 APP_ENV_PATH = AGENT_DIR / "prod" / "app.env"     # app settings; the MQTT credentials are shared from here
+
+# Logging
+LOG_DIR = AGENT_DIR / "logs"
+LOG_FILE = LOG_DIR / "ota_agent.log"
+LOG_MAX_BYTES = 5 * 1024 * 1024   # 5 MB per file
+LOG_BACKUP_COUNT = 5              # keep ota_agent.log.1 .. .5
+
+def _configure_logging():
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    file_handler = logging.handlers.RotatingFileHandler(
+        LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT, encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    # Replace any handlers a prior import may have installed so rotation always takes effect.
+    for h in list(root.handlers):
+        root.removeHandler(h)
+    root.addHandler(file_handler)
+    root.addHandler(stream_handler)
+
+_configure_logging()
+logger = logging.getLogger("ota_agent")
 
 ENV_KEY_MQTT_PORT = "MQTT_PORT"
 ENV_KEY_MQTT_USERNAME = "MQTT_USERNAME"
