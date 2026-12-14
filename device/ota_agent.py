@@ -636,10 +636,20 @@ def restart_pm2_service():
 
 
 def restart_agent_service():
+    # Detach the pm2 CLI into its own process group so the SIGINT pm2 sends to
+    # restart `ota` does not also sweep up this subprocess via the shared
+    # group. A negative returncode (signal death) still means the pm2 daemon
+    # got the command and will perform the restart.
     try:
-        subprocess.run(["pm2", "restart", PM2_AGENT_SERVICE], check=True)
-    except (subprocess.CalledProcessError, OSError) as e:
+        proc = subprocess.run(
+            ["pm2", "restart", PM2_AGENT_SERVICE],
+            timeout=30, start_new_session=True,
+        )
+    except (subprocess.TimeoutExpired, OSError) as e:
         logger.error("Failed to restart the agent (%s): %s", PM2_AGENT_SERVICE, e)
+        return
+    if proc.returncode > 0:
+        logger.error("pm2 restart %s exit %s", PM2_AGENT_SERVICE, proc.returncode)
 
 
 def schedule_agent_restart():
