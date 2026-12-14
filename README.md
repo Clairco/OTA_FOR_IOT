@@ -44,7 +44,7 @@ server/ota_publisher_*.py ──► ota/updates/<target>/... ──► device/ot
 2. Pick which devices in the group this push goes to — see [Selective delivery](#selective-delivery-adding-devices-and-picking-a-mode) below.
 3. Run `python3 server/ota_publisher_thermopile.py` (or the PCS one). The thermopile publisher queries MongoDB, prints the plan (group size, mode, device list, effective target count), and asks for confirmation before building the archive or opening MQTT. Type `y` or `yes` to proceed.
 4. Each targeted device replies on `OTA/ack` with `{"mac": ..., "status": "updated"}`. Non-targeted devices in the group see the manifest, log that they aren't targeted, and ignore the chunks.
-5. The resolved target list (what the publisher actually sent) is written to `server/targets.resolved-<group>-<timestamp>.json` — one file per deployment, so the audit history is preserved.
+5. The resolved target list (what the publisher actually sent) is written to `server/targets_resolved/targets.resolved-<group>-<timestamp>.json` — one file per deployment, so the audit history is preserved. The publisher creates the `targets_resolved/` folder on first run.
 
 ### Selective delivery: adding devices and picking a mode
 
@@ -151,7 +151,7 @@ The publisher then runs this sequence, aborting on the first failure:
 2. **Password gate** — prompts for the agent-OTA password and compares (`hmac.compare_digest`) against the stored PBKDF2 hash. **No retries**: one wrong entry aborts.
 3. **Target resolution** — reads `agent_targets.config.json`, looks up each `sensorName` in MongoDB, prints the effective MAC list.
 4. **Risk acknowledgement** — prints a warning block and asks you to type the exact phrase `I UNDERSTAND`. Anything else aborts.
-5. **Publish** — builds the tarball, publishes manifest + chunks + complete on `OTA_AGENT/<session_id>/...`. Audit record written to `server/agent_targets.resolved.json`.
+5. **Publish** — builds the tarball, publishes manifest + chunks + complete on `OTA_AGENT/<session_id>/...`. Audit record written to `server/targets_resolved/targets.resolved-ota_agent-<timestamp>.json` (shared folder with the normal publisher).
 
 Every step (invocation, password accepted, risk acknowledged, published, aborted, failed) is appended as a JSON line to [`server/agent_publisher.audit.log`](server/agent_publisher.audit.log).
 
