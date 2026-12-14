@@ -47,10 +47,12 @@ SERVER_DIR = Path(__file__).resolve().parent
 PUBLISHER_ENV_PATH = SERVER_DIR / "publisher.env"               # shared with the normal publisher: MQTT + Mongo
 AGENT_PASSWORD_CONFIG_PATH = SERVER_DIR / "agent_publisher.config.json"
 AGENT_TARGETS_CONFIG_PATH = SERVER_DIR / "agent_targets.config.json"
-# write_resolved_file treats this as a directory and writes
-# targets.resolved-ota_agent-<timestamp>.json inside it; one file per push so
-# the audit history is preserved.
-AGENT_TARGETS_RESOLVED_DIR = SERVER_DIR
+# write_resolved_file writes targets.resolved-ota_agent-<timestamp>.json into
+# this directory, one file per push, so the audit history is preserved. The
+# path is resolved from SERVER_DIR so the publisher works no matter where it
+# is run from. Shared with the thermopile publisher so an operator has one
+# place to look for every deployment's audit record.
+AGENT_TARGETS_RESOLVED_DIR = SERVER_DIR / "targets_resolved"
 AUDIT_LOG_PATH = SERVER_DIR / "agent_publisher.audit.log"
 
 # Must match the device agent's AGENT_OTA_TOPIC constant.
