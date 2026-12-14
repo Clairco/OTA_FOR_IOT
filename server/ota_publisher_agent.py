@@ -47,7 +47,10 @@ SERVER_DIR = Path(__file__).resolve().parent
 PUBLISHER_ENV_PATH = SERVER_DIR / "publisher.env"               # shared with the normal publisher: MQTT + Mongo
 AGENT_PASSWORD_CONFIG_PATH = SERVER_DIR / "agent_publisher.config.json"
 AGENT_TARGETS_CONFIG_PATH = SERVER_DIR / "agent_targets.config.json"
-AGENT_TARGETS_RESOLVED_PATH = SERVER_DIR / "agent_targets.resolved.json"
+# write_resolved_file treats this as a directory and writes
+# targets.resolved-ota_agent-<timestamp>.json inside it; one file per push so
+# the audit history is preserved.
+AGENT_TARGETS_RESOLVED_DIR = SERVER_DIR
 AUDIT_LOG_PATH = SERVER_DIR / "agent_publisher.audit.log"
 
 # Must match the device agent's AGENT_OTA_TOPIC constant.
@@ -244,6 +247,8 @@ def _validate_env_patch_file(path: Path):
                 sys.exit(f"[error] {path}: invalid key '{key}' in '{section}'")
             if not isinstance(value, str):
                 sys.exit(f"[error] {path}: value of '{key}' in '{section}' must be a string")
+            if "\n" in value or "\r" in value:
+                sys.exit(f"[error] {path}: value of '{key}' in '{section}' contains a line break")
     removed = patch.get("remove", [])
     if not isinstance(removed, list) or not all(isinstance(k, str) and AGENT_ENV_KEY_PATTERN.match(k) for k in removed):
         sys.exit(f"[error] {path}: 'remove' must be a list of key names")
@@ -324,7 +329,8 @@ def send_bundle_over_mqtt(archive_path: Path, broker: str, port: int, username: 
             end = min(start + chunk_size, total_size)
             payload = data[start:end]
             meta = {"type": "chunk", "index": i, "total": total_chunks}
-            client.publish(f"{topic_prefix}/chunks/meta/{i}", json.dumps(meta), qos=qos)
+            meta_info = client.publish(f"{topic_prefix}/chunks/meta/{i}", json.dumps(meta), qos=qos)
+            meta_info.wait_for_publish()
             info = client.publish(f"{topic_prefix}/chunks/data/{i}", payload, qos=qos)
             info.wait_for_publish()
 
@@ -393,14 +399,14 @@ def main():
 
     env_values = _load_publisher_env(PUBLISHER_ENV_PATH)
 
-    # Password gate ---------------------------------------------------------
-    # First-run writes the password hash but is NOT treated as authentication:
-    # the operator must re-enter the password they just set to get past the
-    # gate, so anyone who happens to run the tool before a real operator cannot
-    # self-authorise a publish by creating the config themselves.
+    # Password gate --------------------------------------------------------
     password_config = _load_password_config(AGENT_PASSWORD_CONFIG_PATH)
     if password_config is None:
         password_config = _set_password_interactive(AGENT_PASSWORD_CONFIG_PATH)
+        # Setting the password is NOT authentication: the operator must re-enter
+        # the password they just set to pass the gate, so anyone who happens to
+        # run the tool before a real operator cannot self-authorise a publish
+        # by creating the config file themselves.
         print("[info] Re-enter the password you just set to continue.")
     _prompt_and_verify_password(password_config)
     _audit("password_ok")
@@ -464,7 +470,9 @@ def main():
             _audit("failed", reason=f"{type(e).__name__}: {e}")
             sys.exit(f"[error] MQTT publish failed: {e}")
 
-        write_resolved_file(AGENT_TARGETS_RESOLVED_PATH, "ota_agent", resolved, manifest_targets, archive_path.name)
+        resolved_path = write_resolved_file(
+            AGENT_TARGETS_RESOLVED_DIR, "ota_agent", resolved, manifest_targets, archive_path.name,
+        )
         _audit(
             "published",
             session_id=result["session_id"],
@@ -472,7 +480,7 @@ def main():
             target_count=len(effective_macs),
             bundle=archive_path.name,
         )
-        print(f"[info] Target audit written to {AGENT_TARGETS_RESOLVED_PATH}")
+        print(f"[info] Target audit written to {resolved_path}")
         print("[info] Publish complete.")
         print(json.dumps(result, indent=2))
 

@@ -12,7 +12,6 @@ import re
 import subprocess
 import sys
 import threading
-import traceback
 import sqlite3
 import uuid
 from pathlib import Path
@@ -232,18 +231,6 @@ TOPIC_SEG_DATA = "data"
 # delivery until the client acks, so OTA messages aren't silently dropped.
 MQTT_SUBSCRIBE_QOS = 1
 
-# Minimum trailing-segment counts after split('/'), used to safely index
-# negative offsets when parsing the topic. For manifest/complete the tail is
-# [session_id, suffix] (2 segments); for chunks it is
-# [session_id, "chunks", "meta"|"data", index] (4 segments).
-MIN_TOPIC_SEGMENTS_MANIFEST_COMPLETE = 2
-MIN_TOPIC_SEGMENTS_CHUNKS = 4
-# Negative offsets of the session_id in each topic shape.
-SESSION_ID_OFFSET_MANIFEST_COMPLETE = -2
-SESSION_ID_OFFSET_CHUNKS = -4
-# Where the chunks marker lives in a chunks topic.
-CHUNKS_MARKER_OFFSET = -3
-
 PM2_SERVICES_TO_RESTART = ("scheduler", "app", "MQTT_Control_Consumer")
 PM2_AGENT_SERVICE = "ota"
 # Restarting the agent kills this process, so it waits for the ack to go out first.
@@ -305,8 +292,31 @@ SELFCHECK_EXIT_MQTT_ERROR = 32
 SELFCHECK_EXIT_SPAWN_TIMEOUT = 97
 SELFCHECK_EXIT_SPAWN_ERROR = 98
 
+# Sessions are pruned after this many seconds without reaching `complete`, so
+# an orphaned app-OTA (publisher killed mid-flight, device loses the broker
+# mid-session, etc.) cannot wedge the agent-OTA concurrency guard forever.
+# Normal sessions finish within seconds; a generous TTL still bounds the wedge.
+SESSION_TTL_SECONDS = 30 * 60
+
 sessions = {}
 skipped_sessions = set()
+
+
+def _prune_expired_sessions():
+    """Drop any session whose created_at is older than SESSION_TTL_SECONDS.
+
+    Called at the top of on_message so the agent-OTA concurrency guard sees
+    only live sessions. Cheap to run: the dict rarely holds more than one.
+    """
+    if not sessions:
+        return
+    now = time.monotonic()
+    expired = [sid for sid, s in sessions.items()
+               if now - s.get("created_at", now) > SESSION_TTL_SECONDS]
+    for sid in expired:
+        kind = sessions[sid].get(SESSION_KIND_KEY, "?")
+        logger.warning("Pruning expired %s session %s (age > %ss)", kind, sid, SESSION_TTL_SECONDS)
+        reset_session(sid)
 
 # =============================
 # get mac address
@@ -1184,10 +1194,13 @@ def handle_agent_ota_complete(client, session_id: str):
     # Mark the swap as pending confirmation before the restart. The new agent
     # finalises it on its first successful on_connect (or is rolled back on the
     # startup gate if it never gets that far).
+    # env_swapped must only be True when there's actually an agent.env.bak on
+    # disk; a patch that resolves to a no-op (`apply_env_patch` returns None)
+    # leaves no backup, so rollback must not try to restore one.
     write_pending_update(
         session_id,
         script_swapped=script_swapped,
-        env_swapped=env_swapped or env_patch_status == ENV_PATCH_STATUS_APPLIED,
+        env_swapped=env_swapped,
     )
 
     reset_session(session_id)
@@ -1336,6 +1349,7 @@ def on_message(client, userdata, msg):
     # The root picks the pipeline (TOPIC -> normal app OTA, AGENT_OTA_TOPIC
     # -> agent self-update). Session id is the segment right above the suffix:
     # one back for manifest/complete, three back for chunks.
+    _prune_expired_sessions()
     if msg.topic.startswith(AGENT_OTA_TOPIC + "/"):
         kind = SESSION_KIND_AGENT
     elif msg.topic.startswith(TOPIC + "/"):
@@ -1385,13 +1399,18 @@ def on_message(client, userdata, msg):
             "manifest": manifest,
             "chunks": {},
             SESSION_KIND_KEY: kind,
+            "created_at": time.monotonic(),
         }
         logger.info("New %s session %s, expecting %s chunks", kind, session_id, manifest['total_chunks'])
 
     elif TOPIC_SEG_CHUNKS in topic_parts and topic_parts[-2] == TOPIC_SEG_DATA:
         if session_id not in sessions:
             return
-        index = int(topic_parts[-1])
+        try:
+            index = int(topic_parts[-1])
+        except ValueError:
+            logger.warning("Dropping chunk with non-numeric index on %s", msg.topic)
+            return
         sessions[session_id]["chunks"][index] = msg.payload
         logger.info("Got chunk %s for %s (%s bytes)", index, session_id, len(msg.payload))
 
@@ -1569,6 +1588,16 @@ if __name__ == "__main__":
     USER = APP_ENV[ENV_KEY_MQTT_USERNAME]
     PASSWORD = APP_ENV[ENV_KEY_MQTT_PASSWORD]
     TOPIC = AGENT_ENV[ENV_KEY_MQTT_BASE_TOPIC]
+
+    # on_message routes by topic prefix (AGENT_OTA_TOPIC wins over TOPIC). If
+    # MQTT_BASE_TOPIC is ever set to the agent-OTA root, every message would
+    # be treated as an agent self-update and the normal pipeline would be
+    # silently inoperative. Refuse that config at startup.
+    if TOPIC == AGENT_OTA_TOPIC:
+        exit_with_config_error(
+            f"{ENV_KEY_MQTT_BASE_TOPIC} must not equal {AGENT_OTA_TOPIC!r}; "
+            f"that root is reserved for the agent self-update pipeline."
+        )
 
     client = paho.Client(client_id="", userdata=None, protocol=paho.MQTTv5)
     client.username_pw_set(USER, PASSWORD)
