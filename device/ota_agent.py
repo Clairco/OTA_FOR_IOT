@@ -1024,12 +1024,15 @@ def publish_confirmation_if_pending(client):
     if pending is not None:
         clear_pending_update()
         prune_agent_backups()
+        # session_id and filename are passed positionally to match the
+        # publish_ack signature. filename is unknown at confirmation time —
+        # the bundle was consumed before the restart — so it is None here.
         publish_ack(
             client, ACK_STATUS_CONFIRMED,
+            pending.get("session_id"), None,
             **{
                 ACK_KEY_MODULE: ACK_MODULE_AGENT,
                 ACK_KEY_STAGE: ACK_STAGE_CONFIRMATION,
-                "session_id": pending.get("session_id"),
             },
         )
         logger.info("Agent-OTA confirmed (session=%s)", pending.get("session_id"))
@@ -1038,11 +1041,11 @@ def publish_confirmation_if_pending(client):
         clear_rollback_marker()
         publish_ack(
             client, ACK_STATUS_FAILED,
+            rollback.get("session_id"), None,
             **{
                 ACK_KEY_MODULE: ACK_MODULE_AGENT,
                 ACK_KEY_STAGE: ACK_STAGE_ROLLBACK,
                 ACK_KEY_REASON: rollback.get("reason", "rolled back"),
-                "session_id": rollback.get("session_id"),
             },
         )
         logger.warning(
