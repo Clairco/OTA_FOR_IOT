@@ -33,9 +33,11 @@ from ack_capture import DeploymentAckCollector, DEFAULT_ACK_WAIT_SECONDS
 SERVER_DIR = Path(__file__).resolve().parent
 PUBLISHER_ENV_PATH = SERVER_DIR / "publisher.env"
 TARGETS_CONFIG_PATH = SERVER_DIR / "targets.config.json"
-# write_resolved_file writes targets.resolved-<group>-<timestamp>.json into this
-# directory, one file per deployment, so the audit history is preserved.
-TARGETS_RESOLVED_DIR = SERVER_DIR
+# write_resolved_file writes targets.resolved-<group>-<timestamp>.json into
+# this directory, one file per deployment, so the audit history is preserved.
+# The path is resolved from SERVER_DIR so the publisher works no matter where
+# it is run from.
+TARGETS_RESOLVED_DIR = SERVER_DIR / "targets_resolved"
 
 REQUIRED_ENV_KEYS = (
     "REPO_PATHS", "DEVICE_GROUP",
