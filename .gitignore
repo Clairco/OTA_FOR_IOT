@@ -51,9 +51,7 @@ Thumbs.db
 
 # Server local/generated state (keep *.example.json templates tracked)
 server/reports/
-server/*.resolved.json
-server/targets.resolved-*.json
-server/agent_targets.resolved-*.json
+server/targets_resolved/
 server/targets.config.json
 server/agent_targets.config.json
 server/agent_publisher.config.json
@@ -61,3 +59,7 @@ server/agent_env_patch.json
 server/publisher.env
 !server/*.example.json
 !server/*.example
+
+# Local-only patch files and notes (keep *.example templates tracked)
+device/agent_env_patch.json
+KNOWN_ISSUES.md
