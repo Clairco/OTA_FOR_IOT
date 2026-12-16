@@ -46,7 +46,7 @@ _XLSX_COLUMNS = (
     "env_patch_applied",
     "env_changes",
     "missing_env_keys",
-    "env_patch",
+    "env_patch_status",
     "app_env_created",
     "env_restored",
     "first_ack_at_utc",
@@ -120,7 +120,7 @@ class DeploymentAckCollector:
             "env_patch_applied": None,
             "env_changes": None,
             "missing_env_keys": None,
-            "env_patch": None,
+            "env_patch_status": None,
             "app_env_created": None,
             "env_restored": None,
             "first_ack_at_utc": None,
@@ -242,7 +242,7 @@ class DeploymentAckCollector:
             row["env_patch_applied"],
             _json_or_none(row["env_changes"]),
             _csv_or_none(row["missing_env_keys"]),
-            row["env_patch"],
+            row["env_patch_status"],
             row["app_env_created"],
             row["env_restored"],
             row["first_ack_at_utc"],
@@ -297,7 +297,7 @@ class DeploymentAckCollector:
 
             for key in (
                 "script_replaced", "env_replaced", "env_patch_applied",
-                "env_changes", "missing_env_keys", "env_patch",
+                "env_changes", "missing_env_keys", "env_patch_status",
                 "app_env_created", "env_restored",
             ):
                 if key in payload and row.get(key) in (None, ""):

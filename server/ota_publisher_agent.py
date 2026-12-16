@@ -255,6 +255,13 @@ def _validate_env_patch_file(path: Path):
     removed = patch.get("remove", [])
     if not isinstance(removed, list) or not all(isinstance(k, str) and AGENT_ENV_KEY_PATTERN.match(k) for k in removed):
         sys.exit(f"[error] {path}: 'remove' must be a list of key names")
+    # Mirror the device-side load_agent_env_patch conflict check so a patch
+    # that lists the same key in both set/set_if_missing and remove is caught
+    # here, before the operator pays the full ship cost.
+    written = set(patch.get("set", {})) | set(patch.get("set_if_missing", {}))
+    conflicts = written & set(removed)
+    if conflicts:
+        sys.exit(f"[error] {path}: keys both set and removed: {sorted(conflicts)}")
 
 
 def _validate_script_file(path: Path):

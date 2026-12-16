@@ -898,6 +898,13 @@ def restore_agent_backups(script_was_swapped: bool, env_was_swapped: bool):
 # pending-state file survives restarts so each spawn can count attempts and the
 # current agent can tell whether it's running post-swap or steady-state.
 
+# Armed once at process startup from the on-disk pending-state file, then consumed
+# by the FIRST successful on_connect of this boot. Keeping it in memory means a
+# later reconnect (Wi-Fi flap, broker restart) cannot re-trigger confirmation and
+# wipe rollback state a second time.
+_confirmation_armed = None
+
+
 def write_pending_update(session_id: str, script_swapped: bool, env_swapped: bool):
     """Record an agent-OTA swap as pending confirmation. Called just before pm2 restart."""
     state = {
@@ -991,7 +998,7 @@ def check_pending_update_on_startup():
         return
     pending["restart_count"] = int(pending.get("restart_count", 0)) + 1
     elapsed = time.time() - float(pending.get("started_at", 0))
-    over_restart_limit = pending["restart_count"] > AGENT_OTA_CONFIRMATION_MAX_RESTARTS
+    over_restart_limit = pending["restart_count"] >= AGENT_OTA_CONFIRMATION_MAX_RESTARTS
     over_time_limit = elapsed > AGENT_OTA_CONFIRMATION_TIMEOUT_SECONDS
     if over_restart_limit or over_time_limit:
         reason = (
@@ -1005,6 +1012,8 @@ def check_pending_update_on_startup():
         AGENT_OTA_PENDING_PATH.write_text(json.dumps(pending))
     except OSError as e:
         logger.warning("Could not update pending-state counter: %s", e)
+    global _confirmation_armed
+    _confirmation_armed = pending
     logger.info(
         "Agent-OTA pending confirmation (session=%s, attempt %s/%s)",
         pending.get("session_id"),
@@ -1019,9 +1028,14 @@ def publish_confirmation_if_pending(client):
     swap is now proven to work, so the .bak files are removed and a
     confirmation ack is sent. Also publishes a rollback failure ack if the
     previous boot rolled us back.
+
+    Confirmation is armed at process startup (see check_pending_update_on_startup)
+    and consumed here at most once per boot; later reconnects are no-ops.
     """
-    pending = read_pending_update()
+    global _confirmation_armed
+    pending = _confirmation_armed
     if pending is not None:
+        _confirmation_armed = None
         clear_pending_update()
         prune_agent_backups()
         # session_id and filename are passed positionally to match the
@@ -1182,6 +1196,8 @@ def handle_agent_ota_complete(client, session_id: str):
             env_patch_changes = apply_env_patch(AGENT_ENV_PATH, env_patch)
             env_swapped = env_patch_changes is not None
             env_patch_status = ENV_PATCH_STATUS_APPLIED
+            if env_patch_changes is None:
+                logger.info("%s applied to %s: no changes", AGENT_BUNDLE_ENV_PATCH, AGENT_ENV_PATH)
     except Exception as e:
         restore_agent_backups(script_swapped, env_swapped)
         fail(ACK_STAGE_REPLACE, f"swap failed: {type(e).__name__}: {e}")
@@ -1343,6 +1359,14 @@ def reset_session(session_id: str):
 
 def on_connect(client, userdata, flags, rc, properties=None):
     logger.info("Connected with result code %s", rc)
+    # Non-zero rc means the broker refused the connection (bad credentials,
+    # not authorised, etc.). Subscribing and publishing the confirmation ack
+    # on a refused connection would wipe .bak files and the pending-state
+    # marker without the server ever hearing about it — leaving the device
+    # unable to roll back. Skip everything until a successful connect.
+    if rc != 0:
+        logger.warning("Connect refused (rc=%s); skipping subscribe and confirmation", rc)
+        return
     for root in (TOPIC, AGENT_OTA_TOPIC):
         client.subscribe(f"{root}/+/{TOPIC_SEG_MANIFEST}", qos=MQTT_SUBSCRIBE_QOS)
         client.subscribe(f"{root}/+/{TOPIC_SEG_CHUNKS}/{TOPIC_SEG_META}/+", qos=MQTT_SUBSCRIBE_QOS)
@@ -1629,6 +1653,6 @@ if __name__ == "__main__":
     try:
         client.loop_forever()
     except KeyboardInterrupt:
-        print("[info] Shutting down on signal.")
+        logger.info("Shutting down on signal.")
     finally:
         client.disconnect()
