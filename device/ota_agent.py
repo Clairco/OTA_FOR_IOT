@@ -1342,6 +1342,9 @@ def reset_session(session_id: str):
     skipped_sessions.discard(session_id)
 
 def on_connect(client, userdata, flags, rc, properties=None):
+    if rc != 0:
+        logger.error("MQTT connect failed with result code %s; not subscribing", rc)
+        return
     logger.info("Connected with result code %s", rc)
     for root in (TOPIC, AGENT_OTA_TOPIC):
         client.subscribe(f"{root}/+/{TOPIC_SEG_MANIFEST}", qos=MQTT_SUBSCRIBE_QOS)
