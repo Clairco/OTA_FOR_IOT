@@ -400,8 +400,17 @@ def replace_live_code(staging: Path, live: Path):
                 continue
             shutil.move(str(item), str(live / item.name))
     except Exception:
-        # Roll back: wipe whatever partial live/ we built and move the backup
-        # back under the original name so the caller sees the pre-swap state.
+        # Roll back: carry any preserved entries we already moved into live/ back
+        # into bak/ (they are no longer in bak/ because shutil.move removed them),
+        # then wipe the partial live/ and rename bak/ to live/ so the caller sees
+        # the pre-swap state with the device-owned files intact.
+        if had_existing and live.exists():
+            for item in live.iterdir():
+                if item.name in PRESERVED_PATHS:
+                    try:
+                        shutil.move(str(item), str(bak / item.name))
+                    except OSError as preserve_err:
+                        logger.error("Could not restore preserved entry %s to backup: %s", item.name, preserve_err)
         try:
             if live.exists():
                 shutil.rmtree(live)
