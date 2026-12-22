@@ -1168,7 +1168,22 @@ def handle_agent_ota_complete(client, session_id: str):
     script_swapped = False
     env_swapped = False
     env_patch_changes = None
+    pending_written = False
     try:
+        # Mark the swap as pending confirmation BEFORE touching the agent files,
+        # so a failure writing this file is caught here (not after the restart
+        # has already been scheduled) and treated as a replace-stage failure.
+        # env_swapped must only be True when there's actually an agent.env.bak on
+        # disk; a patch that resolves to a no-op (`apply_env_patch` returns None)
+        # leaves no backup, so rollback must not try to restore one. The counts
+        # here are the intended outcomes — if a swap below fails we clear the
+        # pending file in the rollback branch.
+        write_pending_update(
+            session_id,
+            script_swapped=has_script,
+            env_swapped=bool(has_env or env_patch is not None),
+        )
+        pending_written = True
         if has_script:
             swap_agent_script(new_script)
             script_swapped = True
@@ -1181,6 +1196,8 @@ def handle_agent_ota_complete(client, session_id: str):
             env_patch_status = ENV_PATCH_STATUS_APPLIED
     except Exception as e:
         restore_agent_backups(script_swapped, env_swapped)
+        if pending_written:
+            clear_pending_update()
         publish_agent_ack_failed(
             client, ACK_STAGE_REPLACE,
             f"swap failed: {type(e).__name__}: {e}",
@@ -1198,18 +1215,6 @@ def handle_agent_ota_complete(client, session_id: str):
             "env_patch_status": env_patch_status,
             "env_changes": env_patch_changes,
         },
-    )
-
-    # Mark the swap as pending confirmation before the restart. The new agent
-    # finalises it on its first successful on_connect (or is rolled back on the
-    # startup gate if it never gets that far).
-    # env_swapped must only be True when there's actually an agent.env.bak on
-    # disk; a patch that resolves to a no-op (`apply_env_patch` returns None)
-    # leaves no backup, so rollback must not try to restore one.
-    write_pending_update(
-        session_id,
-        script_swapped=script_swapped,
-        env_swapped=env_swapped,
     )
 
     reset_session(session_id)
