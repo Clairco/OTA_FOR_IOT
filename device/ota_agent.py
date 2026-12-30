@@ -464,6 +464,13 @@ def write_env_lines_atomically(env_path: Path, lines: list):
     os.replace(tmp_path, env_path)
 
 
+def write_json_atomically(path: Path, data):
+    """Write json via a sibling .tmp and os.replace so a crash never leaves a half-written file."""
+    tmp_path = path.with_name(path.name + ENV_TMP_SUFFIX)
+    tmp_path.write_text(json.dumps(data))
+    os.replace(tmp_path, path)
+
+
 def create_app_env_from_bundle(bundle_env: Path, device_env: Path):
     write_env_lines_atomically(device_env, bundle_env.read_text().splitlines())
 
@@ -904,7 +911,7 @@ def write_pending_update(session_id: str, script_swapped: bool, env_swapped: boo
         "script_swapped": script_swapped,
         "env_swapped": env_swapped,
     }
-    AGENT_OTA_PENDING_PATH.write_text(json.dumps(state))
+    write_json_atomically(AGENT_OTA_PENDING_PATH, state)
 
 
 def read_pending_update():
@@ -938,7 +945,7 @@ def write_rollback_marker(pending: dict, reason: str):
         "reason": reason,
     }
     try:
-        AGENT_OTA_ROLLBACK_PATH.write_text(json.dumps(marker))
+        write_json_atomically(AGENT_OTA_ROLLBACK_PATH, marker)
     except OSError as e:
         logger.error("Could not write rollback marker: %s", e)
 
@@ -998,7 +1005,7 @@ def check_pending_update_on_startup():
         # Exit so pm2 brings us back up running the restored script.
         sys.exit(EXIT_CODE_CONFIG_ERROR)
     try:
-        AGENT_OTA_PENDING_PATH.write_text(json.dumps(pending))
+        write_json_atomically(AGENT_OTA_PENDING_PATH, pending)
     except OSError as e:
         logger.warning("Could not update pending-state counter: %s", e)
     logger.info(
