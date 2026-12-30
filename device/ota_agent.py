@@ -167,6 +167,7 @@ ENV_PATCH_STATUS_SKIPPED_ENV_CREATED = "skipped_env_created"
 ENV_BACKUP_SUFFIX = ".bak"
 ENV_TMP_SUFFIX = ".tmp"
 ENV_FILE_MODE = 0o600
+AGENT_SCRIPT_FILE_MODE = 0o755   # rwxr-xr-x: agent script must stay executable after a swap
 
 # Bundle files that are read by the agent but never deployed.
 NOT_DEPLOYED_PATHS = frozenset({ENV_PATCH_FILE})
@@ -868,7 +869,7 @@ def swap_agent_script(new_script: Path):
     shutil.copy2(AGENT_SCRIPT_PATH, AGENT_SCRIPT_BAK)
     tmp = AGENT_SCRIPT_PATH.with_name(AGENT_SCRIPT_PATH.name + ENV_TMP_SUFFIX)
     tmp.write_bytes(new_script.read_bytes())
-    os.chmod(tmp, 0o755)
+    os.chmod(tmp, AGENT_SCRIPT_FILE_MODE)
     os.replace(tmp, AGENT_SCRIPT_PATH)
 
 
