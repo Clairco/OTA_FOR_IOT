@@ -1413,18 +1413,22 @@ def on_message(client, userdata, msg):
             logger.info("Session %s does not target this device, skipping", session_id)
             skipped_sessions.add(session_id)
             return
-        # Agent-OTA refuses to start while any other session is in flight: a
+        # Agent-OTA refuses to start while any OTHER session is in flight: a
         # collision between pipelines is treated as an accident, and the
-        # self-update loses (publisher will retry).
-        if kind == SESSION_KIND_AGENT and sessions:
-            other = next(iter(sessions.values()))
-            logger.warning("Agent-OTA manifest arrived while %s session is active, rejecting", other.get(SESSION_KIND_KEY))
-            publish_agent_ack_failed(
-                client, ACK_STAGE_CONCURRENCY,
-                f"another session in progress ({other.get(SESSION_KIND_KEY)})",
-            )
-            skipped_sessions.add(session_id)
-            return
+        # self-update loses (publisher will retry). Excluding the current
+        # session_id means a QoS-1 redelivery of this manifest cannot fire the
+        # guard against itself — mirrors the app-OTA logic below.
+        if kind == SESSION_KIND_AGENT:
+            other_sid = next((sid for sid in sessions if sid != session_id), None)
+            if other_sid is not None:
+                other_kind = sessions[other_sid].get(SESSION_KIND_KEY)
+                logger.warning("Agent-OTA manifest arrived while %s session is active, rejecting", other_kind)
+                publish_agent_ack_failed(
+                    client, ACK_STAGE_CONCURRENCY,
+                    f"another session in progress ({other_kind})",
+                )
+                skipped_sessions.add(session_id)
+                return
         # App-OTA does not reject on collision (the publisher may legitimately
         # retry a manifest with a fresh session_id), but two live app sessions
         # racing to replace LIVE_CODE_DIR is a last-writer-wins situation that
