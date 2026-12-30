@@ -1397,6 +1397,13 @@ def on_message(client, userdata, msg):
         return
 
     if topic_parts[-1] == TOPIC_SEG_MANIFEST:
+        # QoS-1 subscriptions can redeliver a manifest after an unacked
+        # disconnect. Treat a second manifest for a session we already know as
+        # an idempotent no-op: resetting the chunks dict here would discard
+        # everything already received and force a full retransmit.
+        if session_id in sessions or session_id in skipped_sessions:
+            logger.info("Manifest redelivery for %s, keeping existing state", session_id)
+            return
         try:
             manifest = json.loads(msg.payload.decode())
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
