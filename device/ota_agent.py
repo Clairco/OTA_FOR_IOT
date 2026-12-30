@@ -1486,7 +1486,19 @@ def on_message(client, userdata, msg):
             logger.warning("Complete for unknown session")
             return
         if sessions[session_id].get(SESSION_KIND_KEY) == SESSION_KIND_AGENT:
-            handle_agent_ota_complete(client, session_id)
+            # Run the full agent-OTA pipeline (up to ~25s of selfcheck + pm2
+            # probe) off the paho callback thread so the MQTT loop keeps
+            # servicing keepalives, acks, and the app-OTA pipeline. paho's
+            # client.publish is thread-safe, and the agent-OTA concurrency
+            # guard already prevents a second agent session from racing with
+            # this one. The worker runs as a daemon so a shutdown during OTA
+            # does not block process exit.
+            threading.Thread(
+                target=handle_agent_ota_complete,
+                args=(client, session_id),
+                name=f"agent-ota-complete-{session_id}",
+                daemon=True,
+            ).start()
             return
         session = sessions[session_id]
         manifest = session["manifest"]
