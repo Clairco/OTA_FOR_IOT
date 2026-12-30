@@ -211,6 +211,21 @@ ACK_STAGE_ROLLBACK = "rollback"           # new agent never reached on_connect; 
 # the old script/env are restored from .bak.
 AGENT_OTA_PENDING_FILE = "agent_ota_pending.json"
 AGENT_OTA_ROLLBACK_FILE = "agent_ota_rollback.json"
+# Field names inside the pending-state JSON file. Pulled out so every reader
+# and writer agrees on the shape; a typo would silently return a default and
+# bypass the restart-count or time-limit check.
+PENDING_KEY_SESSION_ID = "session_id"
+PENDING_KEY_DEVICE_MAC = "device_mac"
+PENDING_KEY_STARTED_AT = "started_at"
+PENDING_KEY_RESTART_COUNT = "restart_count"
+PENDING_KEY_SCRIPT_SWAPPED = "script_swapped"
+PENDING_KEY_ENV_SWAPPED = "env_swapped"
+# Field names inside the rollback marker JSON file.
+ROLLBACK_KEY_SESSION_ID = "session_id"
+ROLLBACK_KEY_DEVICE_MAC = "device_mac"
+ROLLBACK_KEY_REASON = "reason"
+# Additional ack payload keys used by confirmation and rollback acks.
+ACK_KEY_SESSION_ID = "session_id"
 AGENT_OTA_CONFIRMATION_MAX_RESTARTS = 3
 AGENT_OTA_CONFIRMATION_TIMEOUT_SECONDS = 180
 
@@ -934,12 +949,12 @@ def restore_agent_backups(script_was_swapped: bool, env_was_swapped: bool):
 def write_pending_update(session_id: str, script_swapped: bool, env_swapped: bool):
     """Record an agent-OTA swap as pending confirmation. Called just before pm2 restart."""
     state = {
-        "session_id": session_id,
-        "device_mac": MAC_ADDRESS,
-        "started_at": time.time(),
-        "restart_count": 0,
-        "script_swapped": script_swapped,
-        "env_swapped": env_swapped,
+        PENDING_KEY_SESSION_ID: session_id,
+        PENDING_KEY_DEVICE_MAC: MAC_ADDRESS,
+        PENDING_KEY_STARTED_AT: time.time(),
+        PENDING_KEY_RESTART_COUNT: 0,
+        PENDING_KEY_SCRIPT_SWAPPED: script_swapped,
+        PENDING_KEY_ENV_SWAPPED: env_swapped,
     }
     write_json_atomically(AGENT_OTA_PENDING_PATH, state)
 
@@ -970,9 +985,9 @@ def clear_pending_update():
 def write_rollback_marker(pending: dict, reason: str):
     """Record that a rollback happened so the restored agent can ack it after reconnect."""
     marker = {
-        "session_id": pending.get("session_id"),
-        "device_mac": pending.get("device_mac"),
-        "reason": reason,
+        ROLLBACK_KEY_SESSION_ID: pending.get(PENDING_KEY_SESSION_ID),
+        ROLLBACK_KEY_DEVICE_MAC: pending.get(PENDING_KEY_DEVICE_MAC),
+        ROLLBACK_KEY_REASON: reason,
     }
     try:
         write_json_atomically(AGENT_OTA_ROLLBACK_PATH, marker)
@@ -1003,10 +1018,10 @@ def clear_rollback_marker():
 
 def perform_agent_rollback(pending: dict, reason: str):
     """Restore the pre-swap script/env, record the rollback, and let pm2 restart us."""
-    logger.error("Rolling back agent OTA (session=%s): %s", pending.get("session_id"), reason)
+    logger.error("Rolling back agent OTA (session=%s): %s", pending.get(PENDING_KEY_SESSION_ID), reason)
     restore_agent_backups(
-        bool(pending.get("script_swapped")),
-        bool(pending.get("env_swapped")),
+        bool(pending.get(PENDING_KEY_SCRIPT_SWAPPED)),
+        bool(pending.get(PENDING_KEY_ENV_SWAPPED)),
     )
     write_rollback_marker(pending, reason)
     clear_pending_update()
@@ -1022,13 +1037,13 @@ def check_pending_update_on_startup():
     pending = read_pending_update()
     if pending is None:
         return
-    pending["restart_count"] = int(pending.get("restart_count", 0)) + 1
-    elapsed = time.time() - float(pending.get("started_at", 0))
-    over_restart_limit = pending["restart_count"] > AGENT_OTA_CONFIRMATION_MAX_RESTARTS
+    pending[PENDING_KEY_RESTART_COUNT] = int(pending.get(PENDING_KEY_RESTART_COUNT, 0)) + 1
+    elapsed = time.time() - float(pending.get(PENDING_KEY_STARTED_AT, 0))
+    over_restart_limit = pending[PENDING_KEY_RESTART_COUNT] > AGENT_OTA_CONFIRMATION_MAX_RESTARTS
     over_time_limit = elapsed > AGENT_OTA_CONFIRMATION_TIMEOUT_SECONDS
     if over_restart_limit or over_time_limit:
         reason = (
-            f"no confirmation after {pending['restart_count']} restart(s), "
+            f"no confirmation after {pending[PENDING_KEY_RESTART_COUNT]} restart(s), "
             f"{elapsed:.0f}s elapsed"
         )
         perform_agent_rollback(pending, reason)
@@ -1047,8 +1062,8 @@ def check_pending_update_on_startup():
         sys.exit(EXIT_CODE_CONFIG_ERROR)
     logger.info(
         "Agent-OTA pending confirmation (session=%s, attempt %s/%s)",
-        pending.get("session_id"),
-        pending["restart_count"],
+        pending.get(PENDING_KEY_SESSION_ID),
+        pending[PENDING_KEY_RESTART_COUNT],
         AGENT_OTA_CONFIRMATION_MAX_RESTARTS,
     )
 
@@ -1069,10 +1084,10 @@ def publish_confirmation_if_pending(client):
             **{
                 ACK_KEY_MODULE: ACK_MODULE_AGENT,
                 ACK_KEY_STAGE: ACK_STAGE_CONFIRMATION,
-                "session_id": pending.get("session_id"),
+                ACK_KEY_SESSION_ID: pending.get(PENDING_KEY_SESSION_ID),
             },
         )
-        logger.info("Agent-OTA confirmed (session=%s)", pending.get("session_id"))
+        logger.info("Agent-OTA confirmed (session=%s)", pending.get(PENDING_KEY_SESSION_ID))
     rollback = read_rollback_marker()
     if rollback is not None:
         clear_rollback_marker()
@@ -1081,13 +1096,13 @@ def publish_confirmation_if_pending(client):
             **{
                 ACK_KEY_MODULE: ACK_MODULE_AGENT,
                 ACK_KEY_STAGE: ACK_STAGE_ROLLBACK,
-                ACK_KEY_REASON: rollback.get("reason", "rolled back"),
-                "session_id": rollback.get("session_id"),
+                ACK_KEY_REASON: rollback.get(ROLLBACK_KEY_REASON, "rolled back"),
+                ACK_KEY_SESSION_ID: rollback.get(ROLLBACK_KEY_SESSION_ID),
             },
         )
         logger.warning(
             "Reported agent-OTA rollback (session=%s): %s",
-            rollback.get("session_id"), rollback.get("reason"),
+            rollback.get(ROLLBACK_KEY_SESSION_ID), rollback.get(ROLLBACK_KEY_REASON),
         )
 
 
