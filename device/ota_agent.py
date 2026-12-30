@@ -272,6 +272,12 @@ AGENT_OTA_STAGING_DIR = AGENT_DIR / "agent_staging"
 # to, so the concurrency guard can reject an agent-OTA manifest whenever any
 # other session is already in flight (per spec: a collision means an accident).
 SESSION_KIND_KEY = "kind"
+# Keys for the in-memory session dict. Named separately from TOPIC_SEG_MANIFEST /
+# TOPIC_SEG_CHUNKS even where the strings happen to match: these belong to
+# the device's session-state shape, the topic segments to the wire protocol.
+SESSION_KEY_MANIFEST = "manifest"
+SESSION_KEY_CHUNKS = "chunks"
+SESSION_KEY_CREATED_AT = "created_at"
 SESSION_KIND_APP = "app"
 SESSION_KIND_AGENT = "agent"
 
@@ -338,7 +344,7 @@ def _prune_expired_sessions(client):
         return
     now = time.monotonic()
     expired = [sid for sid, s in sessions.items()
-               if now - s.get("created_at", now) > SESSION_TTL_SECONDS]
+               if now - s.get(SESSION_KEY_CREATED_AT, now) > SESSION_TTL_SECONDS]
     for sid in expired:
         kind = sessions[sid].get(SESSION_KIND_KEY, "?")
         logger.warning("Pruning expired %s session %s (age > %ss)", kind, sid, SESSION_TTL_SECONDS)
@@ -1117,17 +1123,17 @@ def handle_agent_ota_complete(client, session_id: str):
     sess = sessions.get(session_id)
     if not sess:
         return
-    manifest = sess["manifest"]
+    manifest = sess[SESSION_KEY_MANIFEST]
 
-    if len(sess["chunks"]) != manifest["total_chunks"]:
+    if len(sess[SESSION_KEY_CHUNKS]) != manifest["total_chunks"]:
         publish_agent_ack_failed(
             client, ACK_STAGE_CHUNKS_MISSING,
-            f"missing chunks: {len(sess['chunks'])}/{manifest['total_chunks']}",
+            f"missing chunks: {len(sess[SESSION_KEY_CHUNKS])}/{manifest['total_chunks']}",
         )
         reset_session(session_id)
         return
 
-    file_bytes = b"".join(sess["chunks"][i] for i in range(manifest["total_chunks"]))
+    file_bytes = b"".join(sess[SESSION_KEY_CHUNKS][i] for i in range(manifest["total_chunks"]))
     sha = hashlib.sha256(file_bytes).hexdigest()
     if sha != manifest["sha256"]:
         publish_agent_ack_failed(client, ACK_STAGE_SHA, "sha256 mismatch")
@@ -1483,10 +1489,10 @@ def on_message(client, userdata, msg):
             if active_ids:
                 logger.warning("App-OTA manifest %s arrived while session(s) %s are still in flight; last to complete wins", session_id, active_ids)
         sessions[session_id] = {
-            "manifest": manifest,
-            "chunks": {},
+            SESSION_KEY_MANIFEST: manifest,
+            SESSION_KEY_CHUNKS: {},
             SESSION_KIND_KEY: kind,
-            "created_at": time.monotonic(),
+            SESSION_KEY_CREATED_AT: time.monotonic(),
         }
         logger.info("New %s session %s, expecting %s chunks", kind, session_id, manifest['total_chunks'])
 
@@ -1498,7 +1504,7 @@ def on_message(client, userdata, msg):
         except ValueError:
             logger.warning("Dropping chunk with non-numeric index on %s", msg.topic)
             return
-        sessions[session_id]["chunks"][index] = msg.payload
+        sessions[session_id][SESSION_KEY_CHUNKS][index] = msg.payload
         logger.info("Got chunk %s for %s (%s bytes)", index, session_id, len(msg.payload))
 
     elif topic_parts[-1] == TOPIC_SEG_COMPLETE:
@@ -1530,8 +1536,8 @@ def on_message(client, userdata, msg):
             ).start()
             return
         session = sessions[session_id]
-        manifest = session["manifest"]
-        received_chunks = session["chunks"]
+        manifest = session[SESSION_KEY_MANIFEST]
+        received_chunks = session[SESSION_KEY_CHUNKS]
 
         if len(received_chunks) != manifest["total_chunks"]:
             logger.warning("Missing chunks: %s/%s", len(received_chunks), manifest['total_chunks'])
