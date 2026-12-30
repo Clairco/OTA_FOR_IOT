@@ -1030,7 +1030,14 @@ def check_pending_update_on_startup():
     try:
         write_json_atomically(AGENT_OTA_PENDING_PATH, pending)
     except OSError as e:
-        logger.warning("Could not update pending-state counter: %s", e)
+        # If the counter cannot be persisted, each pm2 respawn will read the
+        # same stale value and never trip over_restart_limit — a crash-looping
+        # agent would then churn until the wall-clock fallback catches it.
+        # Treat this as unrecoverable: roll back now and let pm2 bring us back
+        # on the restored code.
+        logger.error("Could not update pending-state counter, rolling back: %s", e)
+        perform_agent_rollback(pending, f"pending-state unwritable: {e}")
+        sys.exit(EXIT_CODE_CONFIG_ERROR)
     logger.info(
         "Agent-OTA pending confirmation (session=%s, attempt %s/%s)",
         pending.get("session_id"),
