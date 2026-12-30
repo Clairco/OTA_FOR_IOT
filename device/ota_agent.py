@@ -304,11 +304,13 @@ sessions = {}
 skipped_sessions = set()
 
 
-def _prune_expired_sessions():
+def _prune_expired_sessions(client):
     """Drop any session whose created_at is older than SESSION_TTL_SECONDS.
 
     Called at the top of on_message so the agent-OTA concurrency guard sees
-    only live sessions. Cheap to run: the dict rarely holds more than one.
+    only live sessions. Each pruned session also emits a failure ack so the
+    publisher sees a result rather than an indefinite "no response". Cheap to
+    run: the dict rarely holds more than one.
     """
     if not sessions:
         return
@@ -318,6 +320,14 @@ def _prune_expired_sessions():
     for sid in expired:
         kind = sessions[sid].get(SESSION_KIND_KEY, "?")
         logger.warning("Pruning expired %s session %s (age > %ss)", kind, sid, SESSION_TTL_SECONDS)
+        reason = f"session expired after {SESSION_TTL_SECONDS}s without complete"
+        if kind == SESSION_KIND_AGENT:
+            publish_agent_ack_failed(client, ACK_STAGE_CONCURRENCY, reason)
+        elif kind == SESSION_KIND_APP:
+            publish_ack(
+                client, ACK_STATUS_FAILED,
+                **{ACK_KEY_MODULE: ACK_MODULE_APP, ACK_KEY_REASON: reason},
+            )
         reset_session(sid)
 
 # =============================
@@ -1386,7 +1396,7 @@ def on_message(client, userdata, msg):
     # The root picks the pipeline (TOPIC -> normal app OTA, AGENT_OTA_TOPIC
     # -> agent self-update). Session id is the segment right above the suffix:
     # one back for manifest/complete, three back for chunks.
-    _prune_expired_sessions()
+    _prune_expired_sessions(client)
     if msg.topic.startswith(AGENT_OTA_TOPIC + "/"):
         kind = SESSION_KIND_AGENT
     elif msg.topic.startswith(TOPIC + "/"):
