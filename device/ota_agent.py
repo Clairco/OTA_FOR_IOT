@@ -234,6 +234,7 @@ MQTT_SUBSCRIBE_QOS = 1
 
 PM2_SERVICES_TO_RESTART = ("scheduler", "app", "MQTT_Control_Consumer")
 PM2_AGENT_SERVICE = "ota"
+PM2_RESTART_TIMEOUT_SECS = 30    # ceiling for `pm2 restart <service>`; past this the daemon is presumed hung
 # Restarting the agent kills this process, so it waits for the ack to go out first.
 AGENT_RESTART_DELAY_IN_MS = 3000
 MS_PER_SECOND = 1000
@@ -670,7 +671,7 @@ def restart_agent_service():
     try:
         proc = subprocess.run(
             ["pm2", "restart", PM2_AGENT_SERVICE],
-            timeout=30, start_new_session=True,
+            timeout=PM2_RESTART_TIMEOUT_SECS, start_new_session=True,
         )
     except (subprocess.TimeoutExpired, OSError) as e:
         logger.error("Failed to restart the agent (%s): %s", PM2_AGENT_SERVICE, e)
@@ -721,7 +722,7 @@ def schedule_agent_restart_with_failure_ack(client):
         try:
             proc = subprocess.run(
                 ["pm2", "restart", PM2_AGENT_SERVICE],
-                timeout=30, start_new_session=True,
+                timeout=PM2_RESTART_TIMEOUT_SECS, start_new_session=True,
             )
         except (OSError, subprocess.TimeoutExpired) as e:
             reason = f"pm2 restart failed: {type(e).__name__}"
