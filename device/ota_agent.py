@@ -662,9 +662,15 @@ def publish_ack(client, status: str, **details):
 # ==============================
 def restart_pm2_service():
     try:
-        subprocess.run(["pm2", "restart", *PM2_SERVICES_TO_RESTART], check=True)
+        subprocess.run(
+            ["pm2", "restart", *PM2_SERVICES_TO_RESTART],
+            check=True, timeout=PM2_RESTART_TIMEOUT_SECS,
+        )
         logger.info("PM2 service restarted successfully.")
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
+        # OSError covers a missing `pm2` on PATH (FileNotFoundError), TimeoutExpired
+        # a wedged daemon; without these the exception would escape the paho
+        # on_message callback and kill its thread.
         logger.error("Failed to restart PM2 service: %s", e)
 
 
