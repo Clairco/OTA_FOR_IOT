@@ -68,6 +68,11 @@ AGENT_ENV_REQUIRED_KEYS = (ENV_KEY_MQTT_BASE_TOPIC, ENV_KEY_STAGING_DIR, ENV_KEY
 BROKER_DB_TABLE = "static_ip_config"
 BROKER_DB_COLUMN = "staticIp"
 
+# Linux sysfs path that holds the eth0 interface's hardware address. Agent OTA
+# keys off the device MAC, so the lookup is pinned to the on-board NIC and
+# cannot drift to whatever interface uuid.getnode() happens to pick.
+ETHERNET_MAC_SYSFS_PATH = "/sys/class/net/eth0/address"
+
 EXIT_CODE_CONFIG_ERROR = 1
 
 
@@ -279,7 +284,9 @@ SELFCHECK_APP_ENV_FLAG = "--selfcheck-app-env"
 SELFCHECK_CLIENT_ID_SUFFIX = "_selfcheck"
 SELFCHECK_TIMEOUT_SECS = 15
 SELFCHECK_CONNECT_TIMEOUT_SECS = 10
-SELFCHECK_STDERR_MAX_CHARS = 300  # bounds what we put into the failure reason
+SELFCHECK_MQTT_POLL_INTERVAL_SECS = 0.5   # how often the selfcheck client's loop wakes while waiting for on_connect
+SELFCHECK_STDERR_MAX_CHARS = 300          # bounds what we put into the failure reason
+PM2_DESCRIBE_TIMEOUT_SECS = 10            # ceiling for `pm2 describe <service>`; a hung daemon should not block the swap
 
 # Non-zero exit codes from the selfcheck subprocess. The parent maps these to
 # reason strings in the ack so the server sees which check failed.
@@ -338,7 +345,7 @@ def get_ethernet_mac():
         # For Raspberry Pi/Linux systems
         if platform.system() == "Linux":
             # Try to get eth0 MAC address using subprocess
-            result = subprocess.run(['cat', '/sys/class/net/eth0/address'],
+            result = subprocess.run(['cat', ETHERNET_MAC_SYSFS_PATH],
                                   capture_output=True, text=True)
             if result.returncode == 0:
                 return result.stdout.strip().upper()
@@ -720,7 +727,7 @@ def check_pm2_service_reachable(service: str):
     try:
         result = subprocess.run(
             ["pm2", "describe", service],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=PM2_DESCRIBE_TIMEOUT_SECS,
         )
         if result.returncode != 0:
             return False, f"pm2 describe exit {result.returncode}"
@@ -1312,7 +1319,7 @@ def _selfcheck_mqtt_connect(broker: str, port: int, user: str, password: str, cl
 
     deadline = time.time() + SELFCHECK_CONNECT_TIMEOUT_SECS
     while time.time() < deadline and not state["connected"]:
-        client.loop(timeout=0.5)
+        client.loop(timeout=SELFCHECK_MQTT_POLL_INTERVAL_SECS)
 
     if not state["connected"]:
         _selfcheck_log("mqtt_connect", False, f"not connected, rc={state['rc']}")

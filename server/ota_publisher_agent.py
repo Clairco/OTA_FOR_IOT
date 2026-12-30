@@ -78,6 +78,7 @@ PASSWORD_KDF = "pbkdf2_sha256"
 PASSWORD_ITERATIONS = 200_000
 PASSWORD_SALT_BYTES = 16
 PASSWORD_KEY_BYTES = 32
+PASSWORD_MIN_LENGTH = 8   # operator-chosen password minimum; also the server-side gate during password setup
 
 # =========================
 # Risk acknowledgement
@@ -112,6 +113,7 @@ RISK_PROMPT_TEXT = (
 DEFAULT_CHUNK_SIZE = 256 * 1024
 DEFAULT_QOS = 1
 RETAIN_MANIFEST = False
+MQTT_KEEPALIVE_SECS = 60   # broker drops the client after this many seconds without traffic
 
 # =========================
 # Env + config loaders
@@ -152,8 +154,8 @@ def _set_password_interactive(path: Path):
     print("[info] Pick a strong password — it gates every publish on this pipeline.")
     while True:
         pw1 = getpass.getpass("New agent-OTA password: ")
-        if len(pw1) < 8:
-            print("[warn] Must be at least 8 characters. Try again.")
+        if len(pw1) < PASSWORD_MIN_LENGTH:
+            print(f"[warn] Must be at least {PASSWORD_MIN_LENGTH} characters. Try again.")
             continue
         pw2 = getpass.getpass("Confirm password: ")
         if pw1 != pw2:
@@ -298,7 +300,7 @@ def send_bundle_over_mqtt(archive_path: Path, broker: str, port: int, username: 
     client.username_pw_set(username, password)
 
     try:
-        client.connect(broker, port, keepalive=60)
+        client.connect(broker, port, keepalive=MQTT_KEEPALIVE_SECS)
         client.loop_start()
 
         data = archive_path.read_bytes()
