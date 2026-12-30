@@ -567,7 +567,12 @@ def is_session_targeted(targets, device_mac: str) -> bool:
     mode = targets[TARGETS_KEY_MODE]
     if mode == TARGETS_MODE_ALL:
         return True
-    mac_list = targets.get(TARGETS_KEY_MAC, [])
+    # include/exclude only have meaning with an explicit mac list; a missing or
+    # non-list key is a malformed manifest and must fail closed — not default to
+    # an empty set, which would make `exclude` match every device.
+    if TARGETS_KEY_MAC not in targets:
+        return False
+    mac_list = targets[TARGETS_KEY_MAC]
     if not isinstance(mac_list, list):
         return False
     mac_set = {str(mac).lower() for mac in mac_list}
